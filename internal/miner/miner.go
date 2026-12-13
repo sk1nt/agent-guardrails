@@ -403,10 +403,11 @@ func (p *partial) toolCall(name string, args map[string]any, pathKeys []string, 
 			p.sensitive++
 			continue
 		}
-		head := commandHead(cmd)
-		p.heads[head]++
-		if cls, ok := classOfHead(head); ok {
-			p.risky[cls]++
+		for _, h := range policy.CommandHeads(cmd) {
+			p.heads[h]++
+			if cls, ok := classOfHead(h); ok {
+				p.risky[cls]++
+			}
 		}
 	}
 }
@@ -442,14 +443,23 @@ func commandSensitive(cmd, home string, sens []string) bool {
 	return false
 }
 
-func commandHead(cmd string) string {
-	fields := strings.Fields(cmd)
-	if len(fields) == 0 {
-		return ""
+// isEphemeralWorkspace reports whether root is a scratch tree whose baselines
+// are not worth proposing: /tmp, /var/tmp, /dev/shm, or any */tmp path.
+func isEphemeralWorkspace(root string) bool {
+	root = filepath.Clean(root)
+	switch root {
+	case "/tmp", "/var/tmp", "/dev/shm":
+		return true
 	}
-	return filepath.Base(fields[0])
+	if strings.HasPrefix(root, "/tmp/") || strings.HasPrefix(root, "/var/tmp/") ||
+		strings.HasPrefix(root, "/dev/shm/") {
+		return true
+	}
+	if strings.HasSuffix(root, "/tmp") {
+		return true
+	}
+	return strings.Contains(root, "/tmp/")
 }
-
 func classOfHead(head string) (string, bool) {
 	for _, cls := range riskyClasses {
 		if cls.heads[head] {
@@ -652,6 +662,9 @@ func SynthesizeCandidates(report MineReport, existing policy.Policy) []policy.Ru
 	for _, root := range roots {
 		stats := ws[root]
 		if stats.Sessions < 5 {
+			continue
+		}
+		if isEphemeralWorkspace(root) {
 			continue
 		}
 		id := "ws-baseline-" + slug(root)

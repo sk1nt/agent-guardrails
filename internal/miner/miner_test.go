@@ -190,7 +190,8 @@ func TestSensitiveOmission(t *testing.T) {
 func TestSynthesizeCandidates(t *testing.T) {
 	home := t.TempDir()
 	ompDir := filepath.Join(home, "omp")
-	wsRoot := filepath.Join(home, "projects", "myrepo")
+	// A root outside any tmp tree: the ephemeral-workspace filter keeps it.
+	wsRoot := "/srv/myrepo"
 	for i := range 6 {
 		writeJSONL(t, filepath.Join(ompDir, "s", strings.Repeat("x", i+1)+".jsonl"),
 			`{"type":"session","cwd":"`+wsRoot+`","timestamp":"2026-12-0`+string(rune('1'+i))+`T00:00:00Z"}`,
@@ -331,5 +332,83 @@ func TestLLMErrorNonFatal(t *testing.T) {
 	}
 	if rep.LLMSummary != "" {
 		t.Errorf("summary set on error: %q", rep.LLMSummary)
+	}
+}
+
+func TestCommandHeadsCreditAndRiskyRule(t *testing.T) {
+	home := t.TempDir()
+	ompDir := filepath.Join(home, "omp")
+	writeJSONL(t, filepath.Join(ompDir, "s1", "session.jsonl"),
+		`{"type":"session","cwd":"`+filepath.Join(home, "projects", "repo")+`","timestamp":"2026-12-01T00:00:00Z"}`,
+		ompMessageLine(t, toolCall("bash", map[string]any{"command": "cd /repo && systemctl status foo"})),
+	)
+
+	rep, err := Mine(context.Background(), Options{
+		OMPDir: ompDir, Home: home, Workers: 1,
+	}, policy.Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.CommandHeads["systemctl"] != 1 {
+		t.Errorf("command heads = %v, want systemctl:1", rep.CommandHeads)
+	}
+	var found bool
+	for _, r := range rep.CandidateRules {
+		if r.ID == "audit-risk-systemctl" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("candidate rules missing audit-risk-systemctl: %+v", rep.CandidateRules)
+	}
+}
+
+func TestCommandHeadsMultipleCredited(t *testing.T) {
+	home := t.TempDir()
+	ompDir := filepath.Join(home, "omp")
+	writeJSONL(t, filepath.Join(ompDir, "s1", "session.jsonl"),
+		`{"type":"session","cwd":"`+filepath.Join(home, "projects", "repo")+`","timestamp":"2026-12-01T00:00:00Z"}`,
+		ompMessageLine(t, toolCall("bash", map[string]any{"command": "git status && systemctl restart foo"})),
+	)
+
+	rep, err := Mine(context.Background(), Options{
+		OMPDir: ompDir, Home: home, Workers: 1,
+	}, policy.Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.CommandHeads["git"] != 1 || rep.CommandHeads["systemctl"] != 1 {
+		t.Errorf("command heads = %v, want git:1 and systemctl:1", rep.CommandHeads)
+	}
+}
+
+func TestSynthesizeCandidatesSkipsEphemeralWorkspaces(t *testing.T) {
+	// Synthetic home: SynthesizeCandidates never touches the filesystem.
+	home := "/home/test"
+	ws := func(root string) WorkspaceStats {
+		return WorkspaceStats{Root: root, Sessions: 6, ToolCalls: 10}
+	}
+	proj := home + "/projects/foo"
+	rep := MineReport{Workspaces: map[string]WorkspaceStats{
+		"/tmp":          ws("/tmp"),
+		"/tmp/orchtest": ws("/tmp/orchtest"),
+		home + "/tmp/x": ws(home + "/tmp/x"),
+		home + "/tmp":   ws(home + "/tmp"),
+		"/var/tmp":      ws("/var/tmp"),
+		"/var/tmp/sub":  ws("/var/tmp/sub"),
+		"/dev/shm":      ws("/dev/shm"),
+		"/dev/shm/sub":  ws("/dev/shm/sub"),
+		proj:            ws(proj),
+	}}
+
+	rules := SynthesizeCandidates(rep, policy.Policy{})
+	var roots []string
+	for _, r := range rules {
+		if r.Category == "workspace-scope" {
+			roots = append(roots, r.PathPrefixes...)
+		}
+	}
+	if len(roots) != 1 || roots[0] != proj {
+		t.Errorf("workspace baselines = %v, want [%s]", roots, proj)
 	}
 }

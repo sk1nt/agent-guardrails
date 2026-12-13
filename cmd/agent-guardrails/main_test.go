@@ -2,14 +2,23 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"agent-guardrails/internal/audit"
+	"agent-guardrails/internal/policy"
 )
 
 // runCLI invokes run with the given args and stdin, capturing output.
@@ -363,5 +372,591 @@ func TestCheckAGYFailClosedHomeErrorAllSpellings(t *testing.T) {
 		if !strings.HasPrefix(dec["reason"], "[agent-guardrails] ") || len(dec["reason"]) <= len("[agent-guardrails] ") {
 			t.Errorf("reason = %q, want [agent-guardrails] prefix with detail", dec["reason"])
 		}
+	}
+}
+
+func TestProposeDuplicateSnapshot(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	ompDir := filepath.Join(home, "omp")
+	if err := os.MkdirAll(filepath.Join(ompDir, "s1"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	session := `{"type":"session","cwd":"` + filepath.Join(home, "projects", "repo") + `","timestamp":"2026-12-01T00:00:00Z"}` + "\n" +
+		`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"cd /repo && systemctl status foo"}}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(ompDir, "s1", "session.jsonl"), []byte(session), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(home, "auth.token")
+	if err := os.WriteFile(tokenFile, []byte("tok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record each submitted proposal's candidate binding so repeat runs can
+	// be compared.
+	var submittedSHAs []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+			if ev, ok := body["evidence"].(map[string]any); ok {
+				mu.Lock()
+				submittedSHAs = append(submittedSHAs, fmt.Sprint(ev["candidate_sha256"]))
+				mu.Unlock()
+			}
+		}
+		http.Error(w, `{"error":"proposal with duplicate id already exists"}`, http.StatusConflict)
+	}))
+	defer srv.Close()
+
+	policyPath := filepath.Join(home, "policy.json")
+	candidateOut := filepath.Join(home, "candidate-policy.json")
+	args := []string{
+		"propose",
+		"--agy-dir", filepath.Join(home, "agy"),
+		"--omp-dir", ompDir,
+		"--policy", policyPath,
+		"--candidate-out", candidateOut,
+		"--host-ops-url", srv.URL,
+		"--token-file", tokenFile,
+		"--llm=false",
+	}
+	// Seed the policy so both runs load the same existing bytes: a missing
+	// policy would stamp a fresh UpdatedAt per run and never reuse.
+	if code, _, errOut := runCLI(t, []string{"init", "--policy", policyPath}, ""); code != 0 {
+		t.Fatalf("init exit = %d (stderr: %s)", code, errOut)
+	}
+	code, out, errOut := runCLI(t, args, "")
+	if code != 0 {
+		t.Fatalf("propose exit = %d (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "already submitted (unchanged)") {
+		t.Errorf("stdout = %q, want duplicate notice", out)
+	}
+
+	dir := policy.DefaultProposalsDir(home)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read proposals dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("proposals dir = %v, want one snapshot", entries)
+	}
+	snapshotPath := filepath.Join(dir, entries[0].Name())
+	if !strings.Contains(out, entries[0].Name()[:len(entries[0].Name())-len(".json")]) {
+		t.Errorf("stdout %q does not name snapshot %q", out, entries[0].Name())
+	}
+	if _, err := os.Stat(candidateOut); err != nil {
+		t.Errorf("candidate copy missing: %v", err)
+	}
+	firstBytes, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Repeat run over the identical corpus: the snapshot is reused byte for
+	// byte and the submitted candidate_sha256 is unchanged.
+	code, out, errOut = runCLI(t, args, "")
+	if code != 0 {
+		t.Fatalf("repeat propose exit = %d (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "already submitted (unchanged)") {
+		t.Errorf("repeat stdout = %q, want duplicate notice", out)
+	}
+	repeatBytes, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstBytes, repeatBytes) {
+		t.Error("snapshot bytes changed on identical repeat run")
+	}
+	mu.Lock()
+	if len(submittedSHAs) != 2 || submittedSHAs[0] != submittedSHAs[1] || submittedSHAs[0] == "" {
+		t.Errorf("submitted candidate_sha256 = %v, want two identical non-empty SHAs", submittedSHAs)
+	}
+	mu.Unlock()
+
+	// Differing policy bytes under the same proposal ID: the ID digests rule
+	// IDs and diff only, so shifting UpdatedAt keeps the ID while changing
+	// the snapshot content. The run must fail and leave the snapshot alone.
+	shifted := policy.DefaultPolicy(home)
+	shifted.UpdatedAt = shifted.UpdatedAt.Add(-time.Hour)
+	if err := policy.Save(policyPath, shifted); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI(t, args, "")
+	if code == 0 {
+		t.Fatal("conflicting snapshot accepted")
+	}
+	if !strings.Contains(errOut, "snapshot already exists with different content") {
+		t.Errorf("stderr = %q, want snapshot conflict detail", errOut)
+	}
+	conflictBytes, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstBytes, conflictBytes) {
+		t.Error("snapshot bytes overwritten on conflict")
+	}
+	mu.Lock()
+	if len(submittedSHAs) != 2 {
+		t.Errorf("conflicting run submitted anyway: %d submissions", len(submittedSHAs))
+	}
+	mu.Unlock()
+
+	// --candidate-out inside the proposals dir is rejected before any file
+	// is touched.
+	inner := filepath.Join(dir, "candidate-policy.json")
+	code, _, errOut = runCLI(t, append(append([]string{}, args...), "--candidate-out", inner), "")
+	if code != 1 {
+		t.Errorf("candidate-out inside proposals exit = %d, want 1 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(errOut, "must not be inside") {
+		t.Errorf("stderr = %q, want proposals-dir rejection", errOut)
+	}
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("proposals dir = %v after rejected candidate-out, want one snapshot", entries)
+	}
+}
+
+func TestProposeZeroRulesRepeat(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	policyPath := filepath.Join(home, "policy.json")
+	tokenFile := filepath.Join(home, "auth.token")
+	if err := os.WriteFile(tokenFile, []byte("tok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// An empty corpus synthesizes no candidate rules, so neither run may
+	// reach the host-ops server.
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Error(w, `{"error":"unexpected"}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	args := []string{
+		"propose",
+		"--agy-dir", filepath.Join(home, "agy"),
+		"--omp-dir", filepath.Join(home, "omp"),
+		"--policy", policyPath,
+		"--host-ops-url", srv.URL,
+		"--token-file", tokenFile,
+		"--llm=false",
+	}
+	// Seed the policy so both runs load the same existing bytes.
+	if code, _, errOut := runCLI(t, []string{"init", "--policy", policyPath}, ""); code != 0 {
+		t.Fatalf("init exit = %d (stderr: %s)", code, errOut)
+	}
+
+	dir := policy.DefaultProposalsDir(home)
+	check := func(label string) {
+		code, out, errOut := runCLI(t, args, "")
+		if code != 0 {
+			t.Fatalf("%s propose exit = %d (stderr: %s)", label, code, errOut)
+		}
+		if !strings.Contains(out, "no new candidate rules") {
+			t.Errorf("%s stdout = %q, want no-new-rules notice", label, out)
+		}
+		entries, err := os.ReadDir(dir)
+		if err == nil && len(entries) != 0 {
+			t.Errorf("%s proposals dir = %v, want empty", label, entries)
+		} else if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("%s read proposals dir: %v", label, err)
+		}
+	}
+	check("first")
+
+	// Bump UpdatedAt without adding rules: still no new candidate rules.
+	p, err := policy.LoadOrDefault(policyPath, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.UpdatedAt = p.UpdatedAt.Add(time.Hour)
+	if err := policy.Save(policyPath, p); err != nil {
+		t.Fatal(err)
+	}
+	check("repeat")
+
+	if n := requests.Load(); n != 0 {
+		t.Errorf("host-ops requests = %d, want 0", n)
+	}
+}
+
+func TestProposeSymlinkedProposalsDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// A real proposals dir, symlinked in place of the default one.
+	realProposals := filepath.Join(home, "real-proposals")
+	if err := os.MkdirAll(realProposals, 0700); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := policy.DefaultProposalsDir(home)
+	if err := os.MkdirAll(filepath.Dir(linkDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realProposals, linkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-create a snapshot in the real dir; --candidate-out targets it by
+	// its real path, which must be rejected as inside the proposals dir.
+	id := "ag-policy-symlinktest0000"
+	snapPath := filepath.Join(realProposals, id+".json")
+	snapBytes := []byte("{\"snapshot\":\"symlink-test\"}\n")
+	if err := os.WriteFile(snapPath, snapBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, _, errOut := runCLI(t, []string{
+		"propose",
+		"--agy-dir", filepath.Join(home, "agy"),
+		"--omp-dir", filepath.Join(home, "omp"),
+		"--candidate-out", snapPath,
+		"--llm=false",
+	}, "")
+	if code != 1 {
+		t.Fatalf("propose with symlinked proposals exit = %d, want 1 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(errOut, "must not be inside") {
+		t.Errorf("stderr = %q, want proposals-dir rejection", errOut)
+	}
+	got, err := os.ReadFile(snapPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, snapBytes) {
+		t.Error("snapshot bytes changed by rejected candidate-out")
+	}
+}
+
+func TestProposeCandidateOutIsPolicy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	seed := policy.DefaultPolicy(home)
+	policyPath := filepath.Join(home, "policy.json")
+	if err := policy.Save(policyPath, seed); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// --candidate-out set directly to --policy.
+	code, _, errOut := runCLI(t, []string{
+		"propose",
+		"--policy", policyPath,
+		"--candidate-out", policyPath,
+		"--llm=false",
+	}, "")
+	if code != 1 {
+		t.Fatalf("candidate-out == policy exit = %d, want 1 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(errOut, "must not be the policy") {
+		t.Errorf("stderr = %q, want policy rejection", errOut)
+	}
+	after, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("policy bytes changed by rejected candidate-out")
+	}
+
+	// --candidate-out targeting --policy through a symlinked parent dir.
+	realDir := filepath.Join(home, "real-config")
+	if err := os.MkdirAll(realDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	realPolicy := filepath.Join(realDir, "policy.json")
+	if err := policy.Save(realPolicy, seed); err != nil {
+		t.Fatal(err)
+	}
+	beforeLink, err := os.ReadFile(realPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(home, "link-config")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI(t, []string{
+		"propose",
+		"--policy", realPolicy,
+		"--candidate-out", filepath.Join(linkDir, "policy.json"),
+		"--llm=false",
+	}, "")
+	if code != 1 {
+		t.Fatalf("symlinked candidate-out exit = %d, want 1 (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(errOut, "must not be the policy") {
+		t.Errorf("stderr = %q, want policy rejection", errOut)
+	}
+	afterLink, err := os.ReadFile(realPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeLink, afterLink) {
+		t.Error("policy bytes changed by symlinked candidate-out")
+	}
+}
+
+func TestProposeNoInitDeterministic(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	ompDir := filepath.Join(home, "omp")
+	if err := os.MkdirAll(filepath.Join(ompDir, "s1"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	session := `{"type":"session","cwd":"` + filepath.Join(home, "projects", "repo") + `","timestamp":"2026-12-01T00:00:00Z"}` + "\n" +
+		`{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"cd /repo && systemctl status foo"}}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(ompDir, "s1", "session.jsonl"), []byte(session), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(home, "auth.token")
+	if err := os.WriteFile(tokenFile, []byte("tok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Record each submitted proposal's ID and candidate binding; the second
+	// submission of an ID is a duplicate.
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	var submittedIDs []string
+	var submittedSHAs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+			id, _ := body["id"].(string)
+			mu.Lock()
+			submittedIDs = append(submittedIDs, id)
+			dup := seen[id]
+			seen[id] = true
+			if ev, ok := body["evidence"].(map[string]any); ok {
+				submittedSHAs = append(submittedSHAs, fmt.Sprint(ev["candidate_sha256"]))
+			}
+			mu.Unlock()
+			if dup {
+				http.Error(w, `{"error":"proposal with duplicate id already exists"}`, http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"id":"`+id+`","status":"pending"}`)
+			return
+		}
+		http.Error(w, `{"error":"bad body"}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	policyPath := filepath.Join(home, "policy.json") // never init'd
+	candidateOut := filepath.Join(home, "candidate-policy.json")
+	args := []string{
+		"propose",
+		"--agy-dir", filepath.Join(home, "agy"),
+		"--omp-dir", ompDir,
+		"--policy", policyPath,
+		"--candidate-out", candidateOut,
+		"--host-ops-url", srv.URL,
+		"--token-file", tokenFile,
+		"--llm=false",
+	}
+
+	// First run without init: submits ag-policy-<id> and never creates the
+	// policy file.
+	code, out, errOut := runCLI(t, args, "")
+	if code != 0 {
+		t.Fatalf("first propose exit = %d (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "submitted proposal ag-policy-") {
+		t.Errorf("first stdout = %q, want submitted ag-policy- notice", out)
+	}
+	if _, err := os.Stat(policyPath); !os.IsNotExist(err) {
+		t.Errorf("policy.json created by propose without init: %v", err)
+	}
+
+	dir := policy.DefaultProposalsDir(home)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read proposals dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("proposals dir = %v, want one snapshot", entries)
+	}
+	snapshotPath := filepath.Join(dir, entries[0].Name())
+	firstBytes, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Second run: same snapshot bytes, duplicate notice, no policy file.
+	code, out, errOut = runCLI(t, args, "")
+	if code != 0 {
+		t.Fatalf("repeat propose exit = %d (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "already submitted (unchanged)") {
+		t.Errorf("repeat stdout = %q, want duplicate notice", out)
+	}
+	if _, err := os.Stat(policyPath); !os.IsNotExist(err) {
+		t.Errorf("policy.json created by repeat propose: %v", err)
+	}
+	repeatBytes, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstBytes, repeatBytes) {
+		t.Error("snapshot bytes differ between runs without init")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(submittedIDs) != 2 || submittedIDs[0] != submittedIDs[1] {
+		t.Errorf("submitted IDs = %v, want two identical", submittedIDs)
+	}
+	if !strings.HasPrefix(submittedIDs[0], "ag-policy-") {
+		t.Errorf("submitted ID = %q, want ag-policy- prefix", submittedIDs[0])
+	}
+	if len(submittedSHAs) != 2 || submittedSHAs[0] != submittedSHAs[1] || submittedSHAs[0] == "" {
+		t.Errorf("submitted candidate_sha256 = %v, want two identical non-empty SHAs", submittedSHAs)
+	}
+}
+
+func TestApplyProposalID(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	policyPath := filepath.Join(home, "policy.json")
+	seed := policy.DefaultPolicy(home)
+	if err := policy.Save(policyPath, seed); err != nil {
+		t.Fatal(err)
+	}
+
+	cand := policy.DefaultPolicy(home)
+	cand.LearnedRules = []policy.Rule{{ID: "ws-baseline-x", Category: "workspace-scope", Action: "allow", Mode: "audit", Reason: "test"}}
+	dir := policy.DefaultProposalsDir(home)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.MarshalIndent(cand, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "ag-policy-test0000"
+	if err := os.WriteFile(filepath.Join(dir, id+".json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, errOut := runCLI(t, []string{"apply", "--proposal-id", id, "--policy", policyPath}, "")
+	if code != 0 {
+		t.Fatalf("apply exit = %d (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "applied policy to") || !strings.Contains(out, "1 learned rules") {
+		t.Errorf("stdout = %q", out)
+	}
+
+	updated, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p policy.Policy
+	if err := json.Unmarshal(updated, &p); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.LearnedRules) != 1 || p.LearnedRules[0].ID != "ws-baseline-x" {
+		t.Errorf("policy rules = %+v", p.LearnedRules)
+	}
+	bak, err := os.ReadFile(policyPath + ".bak")
+	if err != nil {
+		t.Fatalf("read bak: %v", err)
+	}
+	var old policy.Policy
+	if err := json.Unmarshal(bak, &old); err != nil {
+		t.Fatal(err)
+	}
+	if len(old.LearnedRules) != 0 {
+		t.Errorf("bak has learned rules: %+v", old.LearnedRules)
+	}
+	fi, err := os.Stat(policyPath + ".bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Errorf("bak mode = %v, want 0600", fi.Mode().Perm())
+	}
+
+	// Neither source flag -> exit 2.
+	code, _, _ = runCLI(t, []string{"apply", "--policy", policyPath}, "")
+	if code != 2 {
+		t.Errorf("apply with no source exit = %d, want 2", code)
+	}
+	// Both source flags -> exit 2.
+	code, _, _ = runCLI(t, []string{"apply", "--proposal-id", id, "--candidate", filepath.Join(dir, id+".json"), "--policy", policyPath}, "")
+	if code != 2 {
+		t.Errorf("apply with both sources exit = %d, want 2", code)
+	}
+	// Unsafe proposal ID -> exit 2.
+	code, _, errOut = runCLI(t, []string{"apply", "--proposal-id", "../escape", "--policy", policyPath}, "")
+	if code != 2 || !strings.Contains(errOut, "invalid proposal ID") {
+		t.Errorf("apply unsafe id exit = %d (stderr: %s), want 2", code, errOut)
+	}
+}
+
+func TestApplyCandidateSHA(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	policyPath := filepath.Join(home, "policy.json")
+	seed := policy.DefaultPolicy(home)
+	if err := policy.Save(policyPath, seed); err != nil {
+		t.Fatal(err)
+	}
+
+	cand := policy.DefaultPolicy(home)
+	cand.LearnedRules = []policy.Rule{{ID: "ws-baseline-x", Category: "workspace-scope", Action: "allow", Mode: "audit", Reason: "test"}}
+	candPath := filepath.Join(home, "candidate.json")
+	data, err := json.MarshalIndent(cand, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(candPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+
+	code, out, errOut := runCLI(t, []string{"apply", "--candidate", candPath, "--expected-sha256", hex.EncodeToString(sum[:]), "--policy", policyPath}, "")
+	if code != 0 {
+		t.Fatalf("apply exit = %d (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "applied policy to") {
+		t.Errorf("stdout = %q", out)
+	}
+	if _, err := os.Stat(policyPath + ".bak"); err != nil {
+		t.Errorf("bak missing: %v", err)
+	}
+
+	// Mismatch: policy.json untouched.
+	before, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runCLI(t, []string{"apply", "--candidate", candPath, "--expected-sha256", "deadbeef", "--policy", policyPath}, "")
+	if code == 0 {
+		t.Fatal("SHA mismatch accepted")
+	}
+	if !strings.Contains(errOut, "sha256") {
+		t.Errorf("stderr = %q, want sha256 detail", errOut)
+	}
+	after, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("policy.json changed on SHA mismatch")
 	}
 }

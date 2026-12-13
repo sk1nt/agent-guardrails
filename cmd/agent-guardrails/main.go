@@ -6,11 +6,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -66,6 +68,8 @@ func runWithHome(args []string, homeFn func() (string, error), stdin io.Reader, 
 		return runMine(rest, home, stdout, stderr)
 	case "propose":
 		return runPropose(rest, home, stdout, stderr)
+	case "apply":
+		return runApply(rest, home, stdout, stderr)
 	case "status":
 		return runStatus(rest, home, stdout, stderr)
 	case "version":
@@ -115,6 +119,7 @@ commands:
   check     evaluate one tool call from stdin (harness agy|omp)
   mine      scan AGY/OMP session corpora for guardrail evidence
   propose   mine, draft a candidate policy, submit to host-ops
+  apply     apply a candidate policy file or a saved proposal snapshot
   status    summarize policy and audit events
   version   print the CLI version
 `)
@@ -472,10 +477,48 @@ func runPropose(args []string, home string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	// The working candidate copy must never land inside the immutable
+	// proposals directory, where it could overwrite a saved snapshot. Check
+	// the clean path and the symlink-resolved path against both the literal
+	// proposals dir and its symlink-resolved target, so a symlinked proposals
+	// dir cannot slip past either.
+	proposalsDir := policy.DefaultProposalsDir(home)
+	resolvedProposalsDir := policy.RealpathDeep(proposalsDir, "", home)
+	candClean := filepath.Clean(policy.ExpandHome(*candidateOut, home))
+	candReal := policy.RealpathDeep(*candidateOut, "", home)
+	if policy.IsUnder(candClean, proposalsDir) || policy.IsUnder(candClean, resolvedProposalsDir) ||
+		policy.IsUnder(candReal, proposalsDir) || policy.IsUnder(candReal, resolvedProposalsDir) {
+		fmt.Fprintf(stderr, "agent-guardrails: propose: --candidate-out %s must not be inside %s\n", *candidateOut, proposalsDir)
+		return 1
+	}
+
+	// The candidate copy must also never be the policy itself: overwriting
+	// the active policy would rewrite the very file the draft was built
+	// from. Compare the clean and absolute forms of both paths, plus the
+	// symlink-resolved form, so a symlinked parent directory cannot slip
+	// past either.
+	policyExpanded := policy.ExpandHome(*policyPath, home)
+	policyAbs, _ := filepath.Abs(policyExpanded)
+	policyClean := policy.RealpathDeep(*policyPath, "", home)
+	if candClean == policyAbs || candClean == filepath.Clean(policyExpanded) || candReal == policyClean {
+		fmt.Fprintf(stderr, "agent-guardrails: propose: --candidate-out %s must not be the policy file %s\n", *candidateOut, *policyPath)
+		return 1
+	}
+
+	// A missing policy file seeds the default policy with a fresh UpdatedAt
+	// per run, so repeated runs without init would draft different bytes
+	// under the same proposal ID. Zero the timestamp when the policy is not
+	// on disk so the draft is deterministic; the file itself is never
+	// created or modified here.
+	_, statErr := os.Stat(policyExpanded)
+
 	existing, err := policy.LoadOrDefault(*policyPath, home)
 	if err != nil {
 		fmt.Fprintf(stderr, "agent-guardrails: propose: %v\n", err)
 		return 1
+	}
+	if statErr != nil && os.IsNotExist(statErr) {
+		existing.UpdatedAt = time.Time{}
 	}
 
 	opts := miner.Options{
@@ -494,15 +537,6 @@ func runPropose(args []string, home string, stdout, stderr io.Writer) int {
 
 	draft := existing
 	draft.LearnedRules = append(append([]policy.Rule{}, existing.LearnedRules...), report.CandidateRules...)
-	if err := policy.Save(*candidateOut, draft); err != nil {
-		fmt.Fprintf(stderr, "agent-guardrails: propose: save candidate policy: %v\n", err)
-		return 1
-	}
-
-	if len(report.CandidateRules) == 0 {
-		fmt.Fprintln(stdout, "no new candidate rules")
-		return 0
-	}
 
 	sub := propose.Submission{
 		BaseURL:        *hostOpsURL,
@@ -517,6 +551,35 @@ func runPropose(args []string, home string, stdout, stderr io.Writer) int {
 		Diff:           policy.DiffSummary(existing, draft),
 	}
 
+	if err := policy.Save(*candidateOut, draft); err != nil {
+		fmt.Fprintf(stderr, "agent-guardrails: propose: save candidate policy: %v\n", err)
+		return 1
+	}
+
+	// A repeat run over an unchanged corpus yields no new rules: report it
+	// and leave the immutable proposals directory untouched.
+	if len(report.CandidateRules) == 0 {
+		fmt.Fprintln(stdout, "no new candidate rules")
+		return 0
+	}
+
+	// The proposal ID is a deterministic digest of the rule IDs and diff, so
+	// it is known before the snapshot is written. Publish the immutable
+	// snapshot under it: an identical snapshot is reused untouched, a
+	// differing one is a conflict that fails the run without touching the
+	// file or submitting.
+	preview := propose.BuildProposal(sub)
+	snapshotPath := filepath.Join(proposalsDir, preview.ID+".json")
+	sha, _, err := policy.PublishSnapshot(snapshotPath, draft)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-guardrails: propose: publish snapshot: %v\n", err)
+		return 1
+	}
+
+	// Bind the submission to the snapshot it was built from.
+	sub.CandidatePath = snapshotPath
+	sub.CandidateSHA256 = sha
+
 	if *dryRun {
 		data, err := json.MarshalIndent(propose.BuildProposal(sub), "", "  ")
 		if err != nil {
@@ -529,10 +592,51 @@ func runPropose(args []string, home string, stdout, stderr io.Writer) int {
 
 	proposal, err := propose.Submit(context.Background(), sub)
 	if err != nil {
+		if errors.Is(err, propose.ErrDuplicateProposal) {
+			fmt.Fprintf(stdout, "proposal %s already submitted (unchanged)\n", preview.ID)
+			return 0
+		}
 		fmt.Fprintf(stderr, "agent-guardrails: propose: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "submitted proposal %s (%d candidate rules)\n", proposal.ID, len(report.CandidateRules))
+	return 0
+}
+
+// proposalIDRe accepts only snapshot-safe IDs: no path separators, no "..".
+var proposalIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+func runApply(args []string, home string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	policyPath := fs.String("policy", policy.DefaultPolicyPath(home), "policy file path")
+	candidate := fs.String("candidate", "", "candidate policy file to apply")
+	proposalID := fs.String("proposal-id", "", "saved proposal snapshot ID to apply")
+	expectedSHA := fs.String("expected-sha256", "", "expected sha256 of the candidate file")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if (*candidate == "") == (*proposalID == "") {
+		fmt.Fprintln(stderr, "agent-guardrails: apply: exactly one of --candidate or --proposal-id is required")
+		return 2
+	}
+
+	candPath := *candidate
+	if *proposalID != "" {
+		if !proposalIDRe.MatchString(*proposalID) || strings.Contains(*proposalID, "..") {
+			fmt.Fprintf(stderr, "agent-guardrails: apply: invalid proposal ID %q\n", *proposalID)
+			return 2
+		}
+		candPath = filepath.Join(policy.DefaultProposalsDir(home), *proposalID+".json")
+	}
+
+	applied, diff, err := policy.ApplyCandidate(*policyPath, candPath, *expectedSHA, home)
+	if err != nil {
+		fmt.Fprintf(stderr, "agent-guardrails: apply: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "applied policy to %s (%d learned rules)\n%s\n", *policyPath, len(applied.LearnedRules), diff)
 	return 0
 }
 

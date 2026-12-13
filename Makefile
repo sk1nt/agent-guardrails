@@ -1,4 +1,4 @@
-.PHONY: build test install-bin install-agy install-omp install-all
+.PHONY: build test install-bin install-agy install-omp install-all install-timer
 
 build:
 	mkdir -p bin && go build -o bin/agent-guardrails ./cmd/agent-guardrails
@@ -19,3 +19,9 @@ install-omp:
 	ln -sfn $(CURDIR)/plugins/omp/agent-guardrails.ts $(HOME)/.omp/agent/extensions/agent-guardrails.ts
 
 install-all: install-bin install-agy install-omp
+
+install-timer:
+	mkdir -p $(HOME)/.config/systemd/user
+	install -m 0644 deploy/agent-guardrails-mine.service $(HOME)/.config/systemd/user/agent-guardrails-mine.service
+	install -m 0644 deploy/agent-guardrails-mine.timer $(HOME)/.config/systemd/user/agent-guardrails-mine.timer
+	systemctl --user daemon-reload

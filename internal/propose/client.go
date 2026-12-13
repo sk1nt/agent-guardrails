@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,7 +46,15 @@ type Submission struct {
 	LLMSummary     string
 	PolicyPath     string
 	Diff           string
+	// CandidatePath and CandidateSHA256 point at the immutable snapshot the
+	// candidate policy was saved to, so host-ops can fetch and verify it.
+	CandidatePath   string
+	CandidateSHA256 string
 }
+
+// ErrDuplicateProposal marks a proposal host-ops already holds: the local
+// run is unchanged and need not be retried.
+var ErrDuplicateProposal = errors.New("host-ops: duplicate proposal")
 
 // HostOpsProposal mirrors host-ops/internal/types.Proposal JSON fields.
 type HostOpsProposal struct {
@@ -84,6 +93,7 @@ func BuildProposal(sub Submission) HostOpsProposal {
 	}
 
 	evidence := map[string]any{
+		"executor":         "agent_guardrails",
 		"agy_sessions":     sub.AGYSessions,
 		"omp_sessions":     sub.OMPSessions,
 		"total_tool_calls": sub.TotalToolCalls,
@@ -93,6 +103,12 @@ func BuildProposal(sub Submission) HostOpsProposal {
 	}
 	if sub.LLMSummary != "" {
 		evidence["llm_summary"] = sub.LLMSummary
+	}
+	if sub.CandidatePath != "" {
+		evidence["candidate_path"] = sub.CandidatePath
+	}
+	if sub.CandidateSHA256 != "" {
+		evidence["candidate_sha256"] = sub.CandidateSHA256
 	}
 
 	return HostOpsProposal{
@@ -150,6 +166,12 @@ func Submit(ctx context.Context, sub Submission) (HostOpsProposal, error) {
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return HostOpsProposal{}, fmt.Errorf("host-ops: read response: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusConflict ||
+		(resp.StatusCode == http.StatusBadRequest &&
+			strings.Contains(strings.ToLower(string(respBody)), "duplicate id")) {
+		return proposal, ErrDuplicateProposal
 	}
 
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {

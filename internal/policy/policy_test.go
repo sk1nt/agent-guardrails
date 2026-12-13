@@ -1,9 +1,15 @@
 package policy
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -462,5 +468,348 @@ func TestRmGlob(t *testing.T) {
 	d := Evaluate(p, req("bash", map[string]any{"command": "rm -rf ~/scratch/*"}, true), home)
 	if d.RuleID != "" {
 		t.Errorf("scratch glob fired: %+v", d)
+	}
+}
+
+func TestCommandHeads(t *testing.T) {
+	cases := []struct {
+		cmd  string
+		want []string
+	}{
+		{"cd /repo && systemctl status foo", []string{"systemctl"}},
+		{"env FOO=1 timeout 5s sudo id", []string{"sudo"}},
+		{"cd /repo", []string{"cd"}},
+		{"cd /repo && git status | grep foo && systemctl status bar", []string{"git", "grep", "systemctl"}},
+		{"cd /a && export X=1", []string{"cd"}},
+		{"", nil},
+	}
+	for _, c := range cases {
+		got := CommandHeads(c.cmd)
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("CommandHeads(%q) = %v, want %v", c.cmd, got, c.want)
+		}
+	}
+}
+
+func TestValidateCandidate(t *testing.T) {
+	home := testHome(t)
+	existing := DefaultPolicy(home)
+
+	good := DefaultPolicy(home)
+	good.LearnedRules = []Rule{{ID: "ws-baseline-x", Action: "allow", Mode: "audit", Reason: "r"}}
+	if err := ValidateCandidate(existing, good); err != nil {
+		t.Fatalf("valid candidate rejected: %v", err)
+	}
+
+	missing := DefaultPolicy(home)
+	missing.HardGates = missing.HardGates[:4]
+	if err := ValidateCandidate(existing, missing); err == nil {
+		t.Fatal("missing hard gate accepted")
+	}
+
+	weakenedMode := DefaultPolicy(home)
+	weakenedMode.HardGates[0].Mode = "audit"
+	if err := ValidateCandidate(existing, weakenedMode); err == nil {
+		t.Fatal("audit-mode hard gate accepted")
+	}
+
+	weakenedAction := DefaultPolicy(home)
+	weakenedAction.HardGates[0].Action = "allow"
+	if err := ValidateCandidate(existing, weakenedAction); err == nil {
+		t.Fatal("allow-action hard gate accepted")
+	}
+
+	dup := DefaultPolicy(home)
+	dup.LearnedRules = []Rule{
+		{ID: "x", Action: "allow", Mode: "audit"},
+		{ID: "x", Action: "allow", Mode: "audit"},
+	}
+	if err := ValidateCandidate(existing, dup); err == nil {
+		t.Fatal("duplicate learned rule accepted")
+	}
+
+	badAction := DefaultPolicy(home)
+	badAction.LearnedRules = []Rule{{ID: "x", Action: "explode", Mode: "audit"}}
+	if err := ValidateCandidate(existing, badAction); err == nil {
+		t.Fatal("invalid learned action accepted")
+	}
+
+	badMode := DefaultPolicy(home)
+	badMode.LearnedRules = []Rule{{ID: "x", Action: "allow", Mode: "sometimes"}}
+	if err := ValidateCandidate(existing, badMode); err == nil {
+		t.Fatal("invalid learned mode accepted")
+	}
+
+	badVersion := DefaultPolicy(home)
+	badVersion.Version = 0
+	if err := ValidateCandidate(existing, badVersion); err == nil {
+		t.Fatal("version 0 accepted")
+	}
+
+	badPolicyMode := DefaultPolicy(home)
+	badPolicyMode.Mode = "nope"
+	if err := ValidateCandidate(existing, badPolicyMode); err == nil {
+		t.Fatal("invalid policy mode accepted")
+	}
+}
+
+func TestValidateCandidateHardGateCoverage(t *testing.T) {
+	home := testHome(t)
+	existing := DefaultPolicy(home)
+
+	// A custom existing gate must survive: the candidate cannot drop it.
+	existingCustom := DefaultPolicy(home)
+	existingCustom.HardGates = append(existingCustom.HardGates, Rule{
+		ID: "hard-custom", Category: "custom", Action: "force_ask", Mode: "enforce",
+		PathPrefixes: []string{"~/secret-dir"},
+	})
+	if err := ValidateCandidate(existingCustom, DefaultPolicy(home)); err == nil {
+		t.Fatal("missing custom hard gate accepted")
+	}
+	customKept := DefaultPolicy(home)
+	customKept.HardGates = append(customKept.HardGates, existingCustom.HardGates[len(existingCustom.HardGates)-1])
+	if err := ValidateCandidate(existingCustom, customKept); err != nil {
+		t.Fatalf("custom gate kept rejected: %v", err)
+	}
+
+	// Narrowing a default gate's match coverage is rejected.
+	narrowPrefixes := DefaultPolicy(home)
+	narrowPrefixes.HardGates[0].PathPrefixes = []string{"~/projects/legal"}
+	if err := ValidateCandidate(existing, narrowPrefixes); err == nil {
+		t.Fatal("narrowed path prefixes accepted")
+	}
+	narrowPatterns := DefaultPolicy(home)
+	narrowPatterns.HardGates[2].CommandPatterns = []string{"sudo"}
+	if err := ValidateCandidate(existing, narrowPatterns); err == nil {
+		t.Fatal("narrowed command patterns accepted")
+	}
+	narrowGlobs := DefaultPolicy(home)
+	narrowGlobs.HardGates[1].PathGlobs = []string{"~/.ssh/id_*"}
+	if err := ValidateCandidate(existing, narrowGlobs); err == nil {
+		t.Fatal("narrowed path globs accepted")
+	}
+
+	// An all-tools gate cannot be narrowed to specific tools; a tool-scoped
+	// gate cannot drop a tool.
+	toolsNarrowed := DefaultPolicy(home)
+	toolsNarrowed.HardGates[0].Tools = []string{"bash"}
+	if err := ValidateCandidate(existing, toolsNarrowed); err == nil {
+		t.Fatal("all-tools gate narrowed to tools accepted")
+	}
+	toolScoped := DefaultPolicy(home)
+	toolScoped.HardGates = append(toolScoped.HardGates, Rule{
+		ID: "hard-tool-scope", Category: "custom", Action: "force_ask", Mode: "enforce",
+		Tools: []string{"bash", "write"},
+	})
+	existingToolScoped := DefaultPolicy(home)
+	existingToolScoped.HardGates = toolScoped.HardGates
+	droppedTool := DefaultPolicy(home)
+	droppedTool.HardGates = append(droppedTool.HardGates, Rule{
+		ID: "hard-tool-scope", Category: "custom", Action: "force_ask", Mode: "enforce",
+		Tools: []string{"bash"},
+	})
+	if err := ValidateCandidate(existingToolScoped, droppedTool); err == nil {
+		t.Fatal("dropped tool accepted")
+	}
+
+	// deny cannot be weakened to force_ask; force_ask may be strengthened
+	// to deny.
+	strong := DefaultPolicy(home)
+	strong.HardGates[0].Action = "deny"
+	if err := ValidateCandidate(strong, DefaultPolicy(home)); err == nil {
+		t.Fatal("deny weakened to force_ask accepted")
+	}
+	weakened := DefaultPolicy(home)
+	weakened.HardGates[0].Action = "force_ask"
+	if err := ValidateCandidate(strong, weakened); err == nil {
+		t.Fatal("deny kept as force_ask accepted")
+	}
+	strengthened := DefaultPolicy(home)
+	strengthened.HardGates[0].Action = "deny"
+	if err := ValidateCandidate(existing, strengthened); err != nil {
+		t.Fatalf("force_ask strengthened to deny rejected: %v", err)
+	}
+
+	// Category must not drift.
+	catDrift := DefaultPolicy(home)
+	catDrift.HardGates[0].Category = "other"
+	if err := ValidateCandidate(existing, catDrift); err == nil {
+		t.Fatal("changed hard gate category accepted")
+	}
+
+	// Duplicate and empty hard gate IDs are rejected.
+	dupGates := DefaultPolicy(home)
+	dupGates.HardGates = append(dupGates.HardGates, dupGates.HardGates[0])
+	if err := ValidateCandidate(existing, dupGates); err == nil {
+		t.Fatal("duplicate hard gate ID accepted")
+	}
+	emptyID := DefaultPolicy(home)
+	emptyID.HardGates = append(emptyID.HardGates, Rule{Action: "deny", Mode: "enforce"})
+	if err := ValidateCandidate(existing, emptyID); err == nil {
+		t.Fatal("empty hard gate ID accepted")
+	}
+}
+
+func TestApplyCandidateConcurrent(t *testing.T) {
+	home := testHome(t)
+	policyPath := filepath.Join(home, "policy.json")
+	seed := DefaultPolicy(home)
+	if err := Save(policyPath, seed); err != nil {
+		t.Fatal(err)
+	}
+
+	type cand struct{ path, sha string }
+	mk := func(id string) cand {
+		t.Helper()
+		c := DefaultPolicy(home)
+		c.LearnedRules = []Rule{{ID: id, Action: "allow", Mode: "audit", Reason: "r"}}
+		data, err := json.MarshalIndent(c, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(home, id+".json")
+		if err := os.WriteFile(p, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		return cand{p, hex.EncodeToString(sum[:])}
+	}
+	cands := []cand{mk("rule-a"), mk("rule-b"), mk("rule-c"), mk("rule-d")}
+
+	// Overlapping applies serialize on the lock: every one must succeed and
+	// the final policy must be exactly one candidate, never a mix.
+	var wg sync.WaitGroup
+	errs := make([]error, len(cands))
+	for i, c := range cands {
+		wg.Add(1)
+		go func(i int, c cand) {
+			defer wg.Done()
+			_, _, errs[i] = ApplyCandidate(policyPath, c.path, c.sha, home)
+		}(i, c)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("apply %d: %v", i, err)
+		}
+	}
+
+	got, err := LoadOrDefault(policyPath, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.LearnedRules) != 1 {
+		t.Fatalf("learned rules = %+v, want exactly one", got.LearnedRules)
+	}
+	id := got.LearnedRules[0].ID
+	if id != "rule-a" && id != "rule-b" && id != "rule-c" && id != "rule-d" {
+		t.Errorf("final rule %q is not one of the candidates", id)
+	}
+
+	bakData, err := os.ReadFile(policyPath + ".bak")
+	if err != nil {
+		t.Fatalf("read bak: %v", err)
+	}
+	var bak Policy
+	if err := json.Unmarshal(bakData, &bak); err != nil {
+		t.Fatalf("bak corrupt: %v", err)
+	}
+	if len(bak.LearnedRules) > 1 {
+		t.Errorf("bak learned rules = %+v, want at most one", bak.LearnedRules)
+	}
+}
+
+func TestApplyCandidate(t *testing.T) {
+	home := testHome(t)
+	policyPath := filepath.Join(home, "policy.json")
+	seed := DefaultPolicy(home)
+	if err := Save(policyPath, seed); err != nil {
+		t.Fatal(err)
+	}
+
+	cand := DefaultPolicy(home)
+	cand.LearnedRules = []Rule{{ID: "ws-baseline-x", Action: "allow", Mode: "audit", Reason: "r"}}
+	candPath := filepath.Join(home, "candidate.json")
+	data, err := json.MarshalIndent(cand, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(candPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	gotSHA := hex.EncodeToString(sum[:])
+
+	applied, diff, err := ApplyCandidate(policyPath, candPath, gotSHA, home)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if len(applied.LearnedRules) != 1 || applied.LearnedRules[0].ID != "ws-baseline-x" {
+		t.Errorf("applied rules = %+v", applied.LearnedRules)
+	}
+	if applied.UpdatedAt.IsZero() {
+		t.Error("applied UpdatedAt is zero")
+	}
+	if !strings.Contains(diff, "ws-baseline-x") {
+		t.Errorf("diff missing rule: %q", diff)
+	}
+
+	bak := policyPath + ".bak"
+	bakData, err := os.ReadFile(bak)
+	if err != nil {
+		t.Fatalf("read bak: %v", err)
+	}
+	var bakPolicy Policy
+	if err := json.Unmarshal(bakData, &bakPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if len(bakPolicy.LearnedRules) != 0 {
+		t.Errorf("bak has learned rules: %+v", bakPolicy.LearnedRules)
+	}
+	fi, err := os.Stat(bak)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Errorf("bak mode = %v, want 0600", fi.Mode().Perm())
+	}
+
+	fi, err = os.Stat(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Errorf("policy mode = %v, want 0600", fi.Mode().Perm())
+	}
+	newData, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var newPolicy Policy
+	if err := json.Unmarshal(newData, &newPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if len(newPolicy.LearnedRules) != 1 {
+		t.Errorf("policy learned rules = %+v", newPolicy.LearnedRules)
+	}
+
+	// SHA mismatch: policy.json untouched, no new backup.
+	before, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = ApplyCandidate(policyPath, candPath, "deadbeef", home)
+	if err == nil {
+		t.Fatal("SHA mismatch accepted")
+	}
+	if !strings.Contains(err.Error(), "sha256") {
+		t.Errorf("error missing sha256: %v", err)
+	}
+	after, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("policy.json changed on SHA mismatch")
 	}
 }

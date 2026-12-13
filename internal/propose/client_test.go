@@ -3,6 +3,7 @@ package propose
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -208,5 +209,70 @@ func TestSubmitNon2xxError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "queue full") {
 		t.Fatalf("error missing body snippet: %v", err)
+	}
+}
+
+func TestBuildProposalExecutorAndCandidateEvidence(t *testing.T) {
+	sub := sampleSubmission()
+	sub.CandidatePath = "/home/x/.config/agent-guardrails/proposals/ag-policy-abc123def456.json"
+	sub.CandidateSHA256 = "deadbeef"
+
+	p := BuildProposal(sub)
+	if p.Evidence["executor"] != "agent_guardrails" {
+		t.Fatalf("executor = %v, want agent_guardrails", p.Evidence["executor"])
+	}
+	if p.Evidence["candidate_path"] != sub.CandidatePath {
+		t.Fatalf("candidate_path = %v", p.Evidence["candidate_path"])
+	}
+	if p.Evidence["candidate_sha256"] != sub.CandidateSHA256 {
+		t.Fatalf("candidate_sha256 = %v", p.Evidence["candidate_sha256"])
+	}
+
+	plain := BuildProposal(sampleSubmission())
+	if plain.Evidence["executor"] != "agent_guardrails" {
+		t.Fatalf("executor missing on plain submission: %#v", plain.Evidence)
+	}
+	if _, ok := plain.Evidence["candidate_path"]; ok {
+		t.Fatal("candidate_path present when empty")
+	}
+	if _, ok := plain.Evidence["candidate_sha256"]; ok {
+		t.Fatal("candidate_sha256 present when empty")
+	}
+}
+
+func TestSubmitDuplicateProposal(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "auth.token")
+	if err := os.WriteFile(tokenFile, []byte("tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		code int
+		body string
+	}{
+		{"409 conflict", http.StatusConflict, `{"error":"duplicate"}`},
+		{"400 duplicate id", http.StatusBadRequest, `{"error":"proposal with duplicate id ag-policy-x already exists"}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, c.body, c.code)
+			}))
+			defer srv.Close()
+
+			sub := sampleSubmission()
+			sub.BaseURL = srv.URL
+			sub.TokenFile = tokenFile
+
+			got, err := Submit(context.Background(), sub)
+			if !errors.Is(err, ErrDuplicateProposal) {
+				t.Fatalf("err = %v, want ErrDuplicateProposal", err)
+			}
+			if got.ID == "" {
+				t.Error("returned proposal missing on duplicate")
+			}
+		})
 	}
 }

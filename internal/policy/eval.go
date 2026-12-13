@@ -12,6 +12,39 @@ type seg struct {
 	head  string
 }
 
+// CommandHeads returns the head program of each shell segment in cmd, in
+// order, with shell-setup heads (cd, pushd, popd, export, set, unset, true,
+// :) filtered out whenever at least one substantive head exists. If every
+// segment is a setup head, only the first head is returned; with no heads at
+// all, nil.
+func CommandHeads(cmd string) []string {
+	setup := map[string]bool{
+		"cd": true, "pushd": true, "popd": true, "export": true,
+		"set": true, "unset": true, "true": true, ":": true,
+	}
+	var heads []string
+	for _, raw := range splitShellSegments(cmd) {
+		clean := stripWrappers(raw)
+		if len(clean) == 0 {
+			continue
+		}
+		heads = append(heads, filepath.Base(clean[0]))
+	}
+	if len(heads) == 0 {
+		return nil
+	}
+	var substantive []string
+	for _, h := range heads {
+		if !setup[h] {
+			substantive = append(substantive, h)
+		}
+	}
+	if len(substantive) > 0 {
+		return substantive
+	}
+	return heads[:1]
+}
+
 // pathArgKeys are the tool-arg keys whose values are treated as paths.
 var pathArgKeys = []string{
 	"Path", "TargetFile", "DirectoryPath", "Cwd", "ScriptPath", "AbsolutePath",

@@ -1,17 +1,35 @@
 package policy
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+	"time"
 )
+
+// ErrSnapshotConflict marks a snapshot path that already exists with
+// different content: proposal snapshots are immutable, so a run whose draft
+// differs from a saved snapshot under the same ID must fail rather than
+// overwrite it.
+var ErrSnapshotConflict = errors.New("snapshot already exists with different content")
 
 // DefaultPolicyPath is where the policy lives: ~/.config/agent-guardrails/policy.json.
 func DefaultPolicyPath(home string) string {
 	return filepath.Join(ExpandHome("~", home), ".config", "agent-guardrails", "policy.json")
+}
+
+// DefaultProposalsDir is where immutable proposal snapshots live:
+// ~/.config/agent-guardrails/proposals.
+func DefaultProposalsDir(home string) string {
+	return filepath.Join(ExpandHome("~", home), ".config", "agent-guardrails", "proposals")
 }
 
 // LoadOrDefault reads the policy at path; a missing file yields DefaultPolicy.
@@ -64,6 +82,63 @@ func Save(path string, p Policy) error {
 		return err
 	}
 	return os.Chmod(path, 0600)
+}
+
+// PublishSnapshot writes p to path as an immutable snapshot and returns its
+// hex SHA-256 and whether an identical snapshot already existed. The fresh
+// snapshot is written to a temp file in the same directory and hard-linked
+// into place, so readers never see a partial file. An existing snapshot with
+// identical bytes is reused untouched; one with different bytes fails with
+// ErrSnapshotConflict and is never modified.
+func PublishSnapshot(path string, p Policy) (string, bool, error) {
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return "", false, err
+	}
+	data = append(data, '\n')
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", false, err
+	}
+
+	tmp, err := os.CreateTemp(dir, ".snapshot-*.json")
+	if err != nil {
+		return "", false, err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return "", false, err
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return "", false, err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return "", false, err
+	}
+	if err := os.Link(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		if !os.IsExist(err) {
+			return "", false, err
+		}
+		existing, err := os.ReadFile(path)
+		if err != nil {
+			return "", false, err
+		}
+		if bytes.Equal(existing, data) {
+			return sha, true, nil
+		}
+		return "", false, fmt.Errorf("%w: %s", ErrSnapshotConflict, path)
+	}
+	os.Remove(tmpName)
+	return sha, false, nil
 }
 
 // DiffSummary renders a short human-readable summary of what changed between
@@ -119,4 +194,208 @@ func ruleIDSet(rules []Rule) map[string]bool {
 		m[r.ID] = true
 	}
 	return m
+}
+
+// ValidateCandidate checks a candidate policy before it is applied: the
+// version and mode must be sane, candidate hard gates must carry unique
+// non-empty IDs, and every default hard gate and every existing hard gate
+// must survive in enforce mode with an action at least as strong, the same
+// category, and full match coverage — neither the default criteria nor the
+// custom existing criteria may be narrowed. Every learned rule must carry a
+// unique ID with a valid action and mode.
+func ValidateCandidate(existing, candidate Policy) error {
+	if candidate.Version < 1 {
+		return fmt.Errorf("candidate version %d < 1", candidate.Version)
+	}
+	if candidate.Mode != "audit" && candidate.Mode != "enforce" {
+		return fmt.Errorf("candidate mode %q not audit|enforce", candidate.Mode)
+	}
+
+	seenIDs := map[string]bool{}
+	for _, g := range candidate.HardGates {
+		if g.ID == "" {
+			return fmt.Errorf("hard gate with empty ID")
+		}
+		if seenIDs[g.ID] {
+			return fmt.Errorf("duplicate hard gate ID %q", g.ID)
+		}
+		seenIDs[g.ID] = true
+	}
+
+	have := map[string]Rule{}
+	for _, g := range candidate.HardGates {
+		have[g.ID] = g
+	}
+
+	// Check the default gates and the existing gates independently so
+	// neither the default criteria nor a custom existing gate's criteria
+	// can be narrowed by the candidate.
+	required := append(append([]Rule{}, DefaultPolicy("").HardGates...), existing.HardGates...)
+	for _, req := range required {
+		cand, ok := have[req.ID]
+		if !ok {
+			return fmt.Errorf("candidate missing hard gate %q", req.ID)
+		}
+		if cand.Mode != "enforce" {
+			return fmt.Errorf("hard gate %q mode %q, want enforce", req.ID, cand.Mode)
+		}
+		if req.Action == "deny" {
+			if cand.Action != "deny" {
+				return fmt.Errorf("hard gate %q action %q, want deny", req.ID, cand.Action)
+			}
+		} else if cand.Action != "force_ask" && cand.Action != "deny" {
+			return fmt.Errorf("hard gate %q action %q, want force_ask|deny", req.ID, cand.Action)
+		}
+		if req.Category != "" && cand.Category != req.Category {
+			return fmt.Errorf("hard gate %q category %q, want %q", req.ID, cand.Category, req.Category)
+		}
+		if len(req.Tools) == 0 {
+			if len(cand.Tools) != 0 {
+				return fmt.Errorf("hard gate %q narrowed to tools %v, want all tools", req.ID, cand.Tools)
+			}
+		} else if len(cand.Tools) > 0 {
+			for _, t := range req.Tools {
+				if !containsString(cand.Tools, t) {
+					return fmt.Errorf("hard gate %q dropped tool %q", req.ID, t)
+				}
+			}
+		}
+		for _, p := range req.PathPrefixes {
+			if !containsString(cand.PathPrefixes, p) {
+				return fmt.Errorf("hard gate %q dropped path prefix %q", req.ID, p)
+			}
+		}
+		for _, g := range req.PathGlobs {
+			if !containsString(cand.PathGlobs, g) {
+				return fmt.Errorf("hard gate %q dropped path glob %q", req.ID, g)
+			}
+		}
+		for _, p := range req.CommandPatterns {
+			if !containsString(cand.CommandPatterns, p) {
+				return fmt.Errorf("hard gate %q dropped command pattern %q", req.ID, p)
+			}
+		}
+	}
+
+	seen := map[string]bool{}
+	for _, r := range candidate.LearnedRules {
+		if r.ID == "" {
+			return fmt.Errorf("learned rule with empty ID")
+		}
+		if seen[r.ID] {
+			return fmt.Errorf("duplicate learned rule ID %q", r.ID)
+		}
+		seen[r.ID] = true
+		switch r.Action {
+		case "allow", "ask", "force_ask", "deny":
+		default:
+			return fmt.Errorf("learned rule %q action %q not allow|ask|force_ask|deny", r.ID, r.Action)
+		}
+		switch r.Mode {
+		case "audit", "enforce":
+		default:
+			return fmt.Errorf("learned rule %q mode %q not audit|enforce", r.ID, r.Mode)
+		}
+	}
+	return nil
+}
+
+// ApplyCandidate validates and applies a candidate policy file to policyPath.
+// When expectedSHA256 is set it must match the candidate file's hex SHA-256
+// (case-insensitive). The apply is serialized by an exclusive flock on
+// policyPath+".lock", so concurrent applies — goroutines or processes —
+// cannot interleave their read, backup, and write. An existing policy is
+// backed up to policyPath+".bak" (the exact bytes that were validated) before
+// the candidate is saved atomically. It returns the applied policy and a
+// human-readable diff against the previous one.
+func ApplyCandidate(policyPath, candidatePath, expectedSHA256, home string) (Policy, string, error) {
+	raw, err := os.ReadFile(candidatePath)
+	if err != nil {
+		return Policy{}, "", fmt.Errorf("read candidate %s: %w", candidatePath, err)
+	}
+	sum := sha256.Sum256(raw)
+	actualSHA := hex.EncodeToString(sum[:])
+	if expectedSHA256 != "" && !strings.EqualFold(actualSHA, expectedSHA256) {
+		return Policy{}, "", fmt.Errorf("candidate %s sha256 %s != expected %s", candidatePath, actualSHA, expectedSHA256)
+	}
+	var candidate Policy
+	if err := json.Unmarshal(raw, &candidate); err != nil {
+		return Policy{}, "", fmt.Errorf("parse candidate %s: %w", candidatePath, err)
+	}
+
+	dir := filepath.Dir(policyPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return Policy{}, "", err
+	}
+	lock, err := os.OpenFile(policyPath+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return Policy{}, "", err
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return Policy{}, "", err
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+
+	// Read the current policy exactly once, under the lock: the bytes are
+	// both the validation baseline and the backup payload.
+	oldBytes, err := os.ReadFile(policyPath)
+	var existing Policy
+	hasExisting := false
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return Policy{}, "", err
+		}
+		existing = DefaultPolicy(home)
+	} else {
+		if err := json.Unmarshal(oldBytes, &existing); err != nil {
+			return Policy{}, "", fmt.Errorf("parse policy %s: %w", policyPath, err)
+		}
+		hasExisting = true
+	}
+
+	if err := ValidateCandidate(existing, candidate); err != nil {
+		return Policy{}, "", err
+	}
+	candidate.UpdatedAt = time.Now().UTC()
+	if hasExisting {
+		if err := backupBytes(policyPath, oldBytes); err != nil {
+			return Policy{}, "", err
+		}
+	}
+	if err := Save(policyPath, candidate); err != nil {
+		return Policy{}, "", err
+	}
+	return candidate, DiffSummary(existing, candidate), nil
+}
+
+// backupBytes copies data to path+".bak" atomically: temp file in the same
+// directory, 0600, rename into place.
+func backupBytes(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".policy-bak-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	bak := path + ".bak"
+	if err := os.Rename(tmpName, bak); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return os.Chmod(bak, 0600)
 }
