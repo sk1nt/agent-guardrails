@@ -1,0 +1,9 @@
+[Unit]
+Description=Agent guardrails: mine AGY/OMP sessions and propose a policy update to host-ops
+Documentation=file://%h/projects/agent-guardrails/README.md
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agent-guardrails propose --llm
+NoNewPrivileges=true
+PrivateTmp=true

@@ -1,0 +1,17 @@
+{
+  "agent-guardrails": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/agent-guardrails check --harness agy",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

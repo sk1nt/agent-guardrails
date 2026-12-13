@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily agent-guardrails mining and host-ops proposal
+
+[Timer]
+OnCalendar=daily
+Persistent=false
+
+[Install]
+WantedBy=timers.target
