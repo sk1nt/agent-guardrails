@@ -556,6 +556,34 @@ func runPropose(args []string, home string, stdout, stderr io.Writer) int {
 		Diff:           policy.DiffSummary(existing, draft),
 	}
 
+	// --dry-run is strictly side-effect-free: no candidate copy, no
+	// proposals directory, no snapshot, no submission. The candidate
+	// binding comes from PreviewSnapshot, so the printed proposal carries
+	// the sha the on-disk snapshot already holds — or the sha a fresh
+	// publish would bind — without touching the filesystem.
+	if *dryRun {
+		if len(report.CandidateRules) == 0 {
+			fmt.Fprintln(stdout, "no new candidate rules")
+			return 0
+		}
+		preview := propose.BuildProposal(sub)
+		snapshotPath := filepath.Join(proposalsDir, preview.ID+".json")
+		sha, _, err := policy.PreviewSnapshot(snapshotPath, draft)
+		if err != nil {
+			fmt.Fprintf(stderr, "agent-guardrails: propose: preview snapshot: %v\n", err)
+			return 1
+		}
+		sub.CandidatePath = snapshotPath
+		sub.CandidateSHA256 = sha
+		out, err := json.MarshalIndent(propose.BuildProposal(sub), "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "agent-guardrails: propose: encode proposal: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, string(out))
+		return 0
+	}
+
 	if err := policy.Save(*candidateOut, draft); err != nil {
 		fmt.Fprintf(stderr, "agent-guardrails: propose: save candidate policy: %v\n", err)
 		return 1
@@ -584,16 +612,6 @@ func runPropose(args []string, home string, stdout, stderr io.Writer) int {
 	// Bind the submission to the snapshot it was built from.
 	sub.CandidatePath = snapshotPath
 	sub.CandidateSHA256 = sha
-
-	if *dryRun {
-		data, err := json.MarshalIndent(propose.BuildProposal(sub), "", "  ")
-		if err != nil {
-			fmt.Fprintf(stderr, "agent-guardrails: propose: encode proposal: %v\n", err)
-			return 1
-		}
-		fmt.Fprintln(stdout, string(data))
-		return 0
-	}
 
 	proposal, err := propose.Submit(context.Background(), sub)
 	if err != nil {

@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func testHome(t *testing.T) string {
@@ -1349,5 +1351,175 @@ func TestExtractPatchPathsMetadataOnlyGit(t *testing.T) {
 	want = []string{"foo.go"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ExtractPatchPaths(normal) = %v, want %v", got, want)
+	}
+}
+
+func TestPublishSnapshotVolatileDriftVsConflict(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "proposals", "snap.json")
+
+	base := DefaultPolicy(t.TempDir())
+	base.UpdatedAt = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	base.LearnedRules = []Rule{{
+		ID:       "ws-baseline-x",
+		Category: "workspace-scope",
+		Action:   "allow",
+		Mode:     "audit",
+		Reason:   "test rule",
+		Evidence: &Evidence{Calls: 10, Sessions: 2, LastSeen: "2026-12-13"},
+	}}
+
+	sha1, reused, err := PublishSnapshot(path, base)
+	if err != nil {
+		t.Fatalf("first publish: %v", err)
+	}
+	if reused {
+		t.Error("first publish reported reuse")
+	}
+	firstBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Volatile drift: a later UpdatedAt and bumped evidence counts under the
+	// same rules. The existing snapshot must be reused untouched and its
+	// on-disk sha returned.
+	drift := base
+	drift.UpdatedAt = time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	drift.LearnedRules = []Rule{{
+		ID:       "ws-baseline-x",
+		Category: "workspace-scope",
+		Action:   "allow",
+		Mode:     "audit",
+		Reason:   "test rule",
+		Evidence: &Evidence{Calls: 99, Sessions: 5, LastSeen: "2026-12-14"},
+	}}
+	sha2, reused, err := PublishSnapshot(path, drift)
+	if err != nil {
+		t.Fatalf("volatile drift publish: %v", err)
+	}
+	if !reused {
+		t.Error("volatile drift publish reused = false, want true")
+	}
+	if sha2 != sha1 {
+		t.Errorf("drift sha = %s, want first-publish sha %s", sha2, sha1)
+	}
+	afterBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstBytes, afterBytes) {
+		t.Error("snapshot bytes changed on volatile drift")
+	}
+
+	// A real rule change under the same path is a conflict.
+	conflict := base
+	conflict.LearnedRules = []Rule{{
+		ID:       "ws-baseline-x",
+		Category: "workspace-scope",
+		Action:   "deny",
+		Mode:     "audit",
+		Reason:   "test rule",
+		Evidence: &Evidence{Calls: 10, Sessions: 2, LastSeen: "2026-12-13"},
+	}}
+	_, reused, err = PublishSnapshot(path, conflict)
+	if !errors.Is(err, ErrSnapshotConflict) {
+		t.Fatalf("rule-change publish err = %v, want ErrSnapshotConflict", err)
+	}
+	if reused {
+		t.Error("conflict publish reused = true, want false")
+	}
+	thirdBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstBytes, thirdBytes) {
+		t.Error("snapshot bytes changed on conflict")
+	}
+}
+
+func TestSnapshotDanglingSymlinkAndDuplicateKeys(t *testing.T) {
+	dir := t.TempDir()
+	p := DefaultPolicy(t.TempDir())
+
+	// Dangling symlink: both entry points must conflict and leave the link
+	// untouched — never follow it, never treat it as absent.
+	linkPath := filepath.Join(dir, "snap.json")
+	if err := os.Symlink("/nonexistent/target", linkPath); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := PreviewSnapshot(linkPath, p)
+	if !errors.Is(err, ErrSnapshotConflict) {
+		t.Errorf("dangling symlink preview err = %v, want ErrSnapshotConflict", err)
+	}
+	_, reused, err := PublishSnapshot(linkPath, p)
+	if !errors.Is(err, ErrSnapshotConflict) {
+		t.Errorf("dangling symlink publish err = %v, want ErrSnapshotConflict", err)
+	}
+	if reused {
+		t.Error("dangling symlink publish reused = true, want false")
+	}
+	got, err := os.Readlink(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "/nonexistent/target" {
+		t.Errorf("symlink target = %q, want /nonexistent/target", got)
+	}
+
+	// Duplicate JSON keys inside a learned rule object: conflict, bytes
+	// untouched. The draft policy carries the last-key-wins action ("deny")
+	// so the semantic comparison alone would reuse the file — the duplicate
+	// key check must fire first.
+	dupPath := filepath.Join(dir, "dup.json")
+	dup := DefaultPolicy(t.TempDir())
+	dup.LearnedRules = append(dup.LearnedRules, Rule{
+		ID:       "ws-dup-key",
+		Category: "workspace-scope",
+		Action:   "allow",
+		Mode:     "audit",
+		Reason:   "test rule",
+	})
+	data, err := json.MarshalIndent(dup, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reasonIdx := strings.LastIndex(string(data), `"reason": "test rule"`)
+	if reasonIdx < 0 {
+		t.Fatal("reason marker not found in marshaled policy")
+	}
+	actionIdx := strings.LastIndex(string(data[:reasonIdx]), `"action": "allow"`)
+	if actionIdx < 0 {
+		t.Fatal("action marker not found in marshaled policy")
+	}
+	dupData := append(append([]byte{}, data[:actionIdx]...), []byte(`"action": "allow", "action": "deny"`)...)
+	dupData = append(dupData, data[actionIdx+len(`"action": "allow"`):]...)
+	if err := os.WriteFile(dupPath, dupData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	dupDeny := dup
+	dupDeny.LearnedRules[len(dupDeny.LearnedRules)-1].Action = "deny"
+
+	before, err := os.ReadFile(dupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = PreviewSnapshot(dupPath, dupDeny)
+	if !errors.Is(err, ErrSnapshotConflict) {
+		t.Errorf("duplicate-key preview err = %v, want ErrSnapshotConflict", err)
+	}
+	_, reused, err = PublishSnapshot(dupPath, dupDeny)
+	if !errors.Is(err, ErrSnapshotConflict) {
+		t.Errorf("duplicate-key publish err = %v, want ErrSnapshotConflict", err)
+	}
+	if reused {
+		t.Error("duplicate-key publish reused = true, want false")
+	}
+	after, err := os.ReadFile(dupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("duplicate-key snapshot bytes changed")
 	}
 }

@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -84,6 +86,145 @@ func Save(path string, p Policy) error {
 	return os.Chmod(path, 0600)
 }
 
+// encodeSnapshotDraft renders p into the canonical snapshot bytes: indented
+// JSON plus a trailing newline, and the sha256 of those bytes. PublishSnapshot
+// and PreviewSnapshot both hash through this one helper, so the draft bytes
+// and their digest can never drift apart.
+func encodeSnapshotDraft(p Policy) ([]byte, [32]byte, error) {
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	data = append(data, '\n')
+	return data, sha256.Sum256(data), nil
+}
+
+// resolveExistingSnapshot is the shared comparison behind both snapshot
+// entry points. A missing path carries the draft's own sha and no reuse; an
+// existing file with identical bytes is reused with the draft sha; an
+// existing file that parses to a semantically equal policy is reused with
+// its own on-disk sha, so the submission binds the bytes host-ops fetches;
+// anything else is a conflict on the immutable path.
+func resolveExistingSnapshot(path string, p Policy, draftData []byte) (string, bool, error) {
+	draftSum := sha256.Sum256(draftData)
+	// Lstat before ReadFile: a dangling symlink or a non-regular entry at
+	// path must never be followed or treated as absent. Only a true
+	// not-exist means the path is free.
+	lstat, lerr := os.Lstat(path)
+	if lerr != nil {
+		if os.IsNotExist(lerr) {
+			return hex.EncodeToString(draftSum[:]), false, nil
+		}
+		return "", false, lerr
+	}
+	if lstat.Mode()&os.ModeSymlink != 0 || !lstat.Mode().IsRegular() {
+		return "", true, fmt.Errorf("%w: %s", ErrSnapshotConflict, path)
+	}
+	existing, err := os.ReadFile(path)
+	if err != nil {
+		return "", false, err
+	}
+	if bytes.Equal(existing, draftData) {
+		return hex.EncodeToString(draftSum[:]), true, nil
+	}
+	// encoding/json.Unmarshal silently keeps the last of duplicate keys,
+	// so a file with duplicate keys parses to a policy the bytes do not
+	// say: reject it as a conflict before any semantic comparison.
+	if rejectDuplicateJSONKeys(existing) != nil {
+		return "", true, fmt.Errorf("%w: %s", ErrSnapshotConflict, path)
+	}
+	// Volatile corpus metadata — UpdatedAt, per-rule Evidence, and
+	// workspace baselines — does not change what the guards decide.
+	// When the existing snapshot parses and is semantically equal,
+	// reuse it untouched and return its on-disk sha, so the
+	// submission's candidate_sha256 matches the bytes host-ops fetches.
+	var existingPolicy Policy
+	if err := json.Unmarshal(existing, &existingPolicy); err == nil && policySemanticallyEqual(existingPolicy, p) {
+		existingSum := sha256.Sum256(existing)
+		return hex.EncodeToString(existingSum[:]), true, nil
+	}
+	return "", true, fmt.Errorf("%w: %s", ErrSnapshotConflict, path)
+}
+
+// rejectDuplicateJSONKeys reports whether data contains an object with a
+// duplicate key at any nesting depth, or trailing tokens after the root
+// value. A snapshot with duplicate keys is a conflict on the immutable
+// path: Unmarshal would keep the last occurrence, so the parsed policy
+// would not match the bytes host-ops fetches.
+func rejectDuplicateJSONKeys(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := validateNoDupJSONKeys(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return fmt.Errorf("trailing tokens after root value")
+	}
+	return nil
+}
+
+// validateNoDupJSONKeys walks one JSON value from dec, checking every
+// object for duplicate keys as it descends.
+func validateNoDupJSONKeys(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := map[string]bool{}
+		for dec.More() {
+			ktok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			k, ok := ktok.(string)
+			if !ok {
+				return fmt.Errorf("non-string object key")
+			}
+			if seen[k] {
+				return fmt.Errorf("duplicate key %q", k)
+			}
+			seen[k] = true
+			if err := validateNoDupJSONKeys(dec); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil { // consume '}'
+			return err
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			if err := validateNoDupJSONKeys(dec); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.Token(); err != nil { // consume ']'
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("unexpected delimiter %v", delim)
+}
+
+// PreviewSnapshot is the read-only counterpart of PublishSnapshot: it
+// reports the sha a snapshot at path carries for p — the draft's own sha
+// when the path is free, the on-disk sha when an identical or semantically
+// equal snapshot exists — without creating the directory, the file, or any
+// link.
+func PreviewSnapshot(path string, p Policy) (string, bool, error) {
+	data, _, err := encodeSnapshotDraft(p)
+	if err != nil {
+		return "", false, err
+	}
+	return resolveExistingSnapshot(path, p, data)
+}
+
 // PublishSnapshot writes p to path as an immutable snapshot and returns its
 // hex SHA-256 and whether an identical snapshot already existed. The fresh
 // snapshot is written to a temp file in the same directory and hard-linked
@@ -91,13 +232,10 @@ func Save(path string, p Policy) error {
 // identical bytes is reused untouched; one with different bytes fails with
 // ErrSnapshotConflict and is never modified.
 func PublishSnapshot(path string, p Policy) (string, bool, error) {
-	data, err := json.MarshalIndent(p, "", "  ")
+	data, sum, err := encodeSnapshotDraft(p)
 	if err != nil {
 		return "", false, err
 	}
-	data = append(data, '\n')
-	sum := sha256.Sum256(data)
-	sha := hex.EncodeToString(sum[:])
 
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -128,17 +266,53 @@ func PublishSnapshot(path string, p Policy) (string, bool, error) {
 		if !os.IsExist(err) {
 			return "", false, err
 		}
-		existing, err := os.ReadFile(path)
+		// The helper's bool is "a snapshot exists here", which is true even
+		// on conflict; PublishSnapshot's is "an identical one was reused",
+		// so the flag only forwards when the helper resolved without error.
+		// Never report success after EEXIST unless an existing regular
+		// snapshot was actually verified and reused.
+		sha, reused, err := resolveExistingSnapshot(path, p, data)
 		if err != nil {
 			return "", false, err
 		}
-		if bytes.Equal(existing, data) {
-			return sha, true, nil
+		if !reused {
+			return "", false, fmt.Errorf("%w: %s", ErrSnapshotConflict, path)
 		}
-		return "", false, fmt.Errorf("%w: %s", ErrSnapshotConflict, path)
+		return sha, reused, nil
 	}
 	os.Remove(tmpName)
-	return sha, false, nil
+	return hex.EncodeToString(sum[:]), false, nil
+}
+
+// policySemanticallyEqual reports whether two policies enforce the same
+// guards: identical version and mode, and equal hard gates and learned
+// rules. Per-rule Evidence, UpdatedAt, and WorkspaceBaselines are volatile
+// corpus metadata and are ignored, so a re-mine that only bumped counters
+// reuses the existing snapshot instead of conflicting with it.
+func policySemanticallyEqual(a, b Policy) bool {
+	if a.Version != b.Version || a.Mode != b.Mode {
+		return false
+	}
+	return rulesSemanticallyEqual(a.HardGates, b.HardGates) &&
+		rulesSemanticallyEqual(a.LearnedRules, b.LearnedRules)
+}
+
+func rulesSemanticallyEqual(a, b []Rule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.ID != y.ID || x.Category != y.Category || x.Action != y.Action || x.Mode != y.Mode ||
+			x.Reason != y.Reason ||
+			!slices.Equal(x.Tools, y.Tools) ||
+			!slices.Equal(x.PathPrefixes, y.PathPrefixes) ||
+			!slices.Equal(x.PathGlobs, y.PathGlobs) ||
+			!slices.Equal(x.CommandPatterns, y.CommandPatterns) {
+			return false
+		}
+	}
+	return true
 }
 
 // DiffSummary renders a short human-readable summary of what changed between

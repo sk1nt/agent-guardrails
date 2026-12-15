@@ -628,10 +628,13 @@ func TestProposeDuplicateSnapshot(t *testing.T) {
 	mu.Unlock()
 
 	// Differing policy bytes under the same proposal ID: the ID digests rule
-	// IDs and diff only, so shifting UpdatedAt keeps the ID while changing
-	// the snapshot content. The run must fail and leave the snapshot alone.
+	// IDs and diff only, so a changed hard gate keeps the ID while changing
+	// the snapshot content. UpdatedAt alone is now volatile metadata and is
+	// reused, so the conflict is driven by the real gate change. The run
+	// must fail and leave the snapshot alone.
 	shifted := policy.DefaultPolicy(home)
 	shifted.UpdatedAt = shifted.UpdatedAt.Add(-time.Hour)
+	shifted.HardGates[0].Action = "deny"
 	if err := policy.Save(policyPath, shifted); err != nil {
 		t.Fatal(err)
 	}
@@ -1110,4 +1113,206 @@ func TestApplyCandidateSHA(t *testing.T) {
 	if !bytes.Equal(before, after) {
 		t.Error("policy.json changed on SHA mismatch")
 	}
+}
+
+func TestProposeDryRunNoWritesAndCorpusDrift(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	ompDir := filepath.Join(home, "omp")
+	if err := os.MkdirAll(filepath.Join(ompDir, "s1"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(home, "projects", "repo")
+	sessionLine := `{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","name":"bash","arguments":{"command":"ls -la"}}]}}` + "\n"
+	session := `{"type":"session","cwd":"` + repo + `","timestamp":"2026-12-01T00:00:00Z"}` + "\n" + sessionLine
+	if err := os.WriteFile(filepath.Join(ompDir, "s1", "session.jsonl"), []byte(session), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(home, "auth.token")
+	if err := os.WriteFile(tokenFile, []byte("tok\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// host-ops accepts the first proposal and reports duplicates after.
+	var mu sync.Mutex
+	var requests atomic.Int32
+	seen := map[string]bool{}
+	var submittedSHAs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err == nil {
+			id, _ := body["id"].(string)
+			mu.Lock()
+			dup := seen[id]
+			seen[id] = true
+			if ev, ok := body["evidence"].(map[string]any); ok {
+				submittedSHAs = append(submittedSHAs, fmt.Sprint(ev["candidate_sha256"]))
+			}
+			mu.Unlock()
+			if dup {
+				http.Error(w, `{"error":"proposal with duplicate id already exists"}`, http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"id":"`+id+`","status":"pending"}`)
+			return
+		}
+		http.Error(w, `{"error":"bad body"}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	policyPath := filepath.Join(home, "policy.json")
+	candidateOut := filepath.Join(home, "candidate-policy.json")
+	args := []string{
+		"propose",
+		"--agy-dir", filepath.Join(home, "agy"),
+		"--omp-dir", ompDir,
+		"--policy", policyPath,
+		"--candidate-out", candidateOut,
+		"--host-ops-url", srv.URL,
+		"--token-file", tokenFile,
+		"--llm=false",
+	}
+	if code, _, errOut := runCLI(t, []string{"init", "--policy", policyPath}, ""); code != 0 {
+		t.Fatalf("init exit = %d (stderr: %s)", code, errOut)
+	}
+
+	// Seed a learned workspace-scope rule so the miner synthesizes the
+	// workspace-boundary guard, whose Reason is static: only its evidence
+	// counts move when the corpus grows.
+	seeded, err := policy.LoadOrDefault(policyPath, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seeded.LearnedRules = []policy.Rule{{
+		ID:           "ws-baseline-repo",
+		Category:     "workspace-scope",
+		Action:       "allow",
+		Mode:         "audit",
+		PathPrefixes: []string{repo},
+		Reason:       "seeded baseline",
+	}}
+	if err := policy.Save(policyPath, seeded); err != nil {
+		t.Fatal(err)
+	}
+
+	// --dry-run: valid proposal JSON, nothing written anywhere.
+	code, out, errOut := runCLI(t, append(append([]string{}, args...), "--dry-run"), "")
+	if code != 0 {
+		t.Fatalf("dry-run propose exit = %d (stderr: %s)", code, errOut)
+	}
+	var proposal map[string]any
+	if err := json.Unmarshal([]byte(out), &proposal); err != nil {
+		t.Fatalf("dry-run stdout not JSON: %v (%s)", err, out)
+	}
+	if id, _ := proposal["id"].(string); id == "" {
+		t.Errorf("dry-run proposal id empty: %s", out)
+	}
+	ev, _ := proposal["evidence"].(map[string]any)
+	firstSHA, _ := ev["candidate_sha256"].(string)
+	if firstSHA == "" {
+		t.Errorf("dry-run evidence.candidate_sha256 empty: %v", ev)
+	}
+	if _, err := os.Stat(candidateOut); !os.IsNotExist(err) {
+		t.Errorf("--candidate-out written by dry-run: %v", err)
+	}
+	dir := policy.DefaultProposalsDir(home)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Errorf("proposals dir created by dry-run: %v", err)
+	}
+
+	// Real run: snapshot written, proposal accepted.
+	code, out, errOut = runCLI(t, args, "")
+	if code != 0 {
+		t.Fatalf("real propose exit = %d (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "submitted proposal ") {
+		t.Errorf("real stdout = %q, want submitted notice", out)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read proposals dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("proposals dir = %v, want one snapshot", entries)
+	}
+	snapshotPath := filepath.Join(dir, entries[0].Name())
+	firstBytes, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	onDiskSum := sha256.Sum256(firstBytes)
+	if got := hex.EncodeToString(onDiskSum[:]); got != firstSHA {
+		t.Errorf("dry-run preview sha %q != published snapshot sha %q", firstSHA, got)
+	}
+	if _, err := os.Stat(candidateOut); err != nil {
+		t.Errorf("candidate copy missing after real run: %v", err)
+	}
+
+	// Corpus drift: append another tool call to the same session. The
+	// guard rule's evidence count moves but its ID and Reason do not, so
+	// the snapshot is reused and the sha is unchanged.
+	if err := os.WriteFile(filepath.Join(ompDir, "s1", "session.jsonl"), []byte(session+sessionLine), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second dry-run after the drift: still read-only, still no POST, and
+	// the binding is the immutable on-disk snapshot's sha — not the
+	// drifted draft's hash.
+	candBefore, err := os.ReadFile(candidateOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqsBefore := requests.Load()
+	code, out, errOut = runCLI(t, append(append([]string{}, args...), "--dry-run"), "")
+	if code != 0 {
+		t.Fatalf("second dry-run exit = %d (stderr: %s)", code, errOut)
+	}
+	var drifted map[string]any
+	if err := json.Unmarshal([]byte(out), &drifted); err != nil {
+		t.Fatalf("second dry-run stdout not JSON: %v (%s)", err, out)
+	}
+	ev2, _ := drifted["evidence"].(map[string]any)
+	sha2, _ := ev2["candidate_sha256"].(string)
+	if want := hex.EncodeToString(onDiskSum[:]); sha2 != want {
+		t.Errorf("second dry-run candidate_sha256 = %q, want on-disk snapshot sha %q", sha2, want)
+	}
+	if n := requests.Load(); n != reqsBefore {
+		t.Errorf("second dry-run sent %d request(s), want 0", n-reqsBefore)
+	}
+	candAfter, err := os.ReadFile(candidateOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(candBefore, candAfter) {
+		t.Error("candidate copy changed by second dry-run")
+	}
+	snapMid, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstBytes, snapMid) {
+		t.Error("snapshot bytes changed by second dry-run")
+	}
+
+	code, out, errOut = runCLI(t, args, "")
+	if code != 0 {
+		t.Fatalf("drift propose exit = %d (stderr: %s)", code, errOut)
+	}
+	if !strings.Contains(out, "already submitted (unchanged)") {
+		t.Errorf("drift stdout = %q, want duplicate notice", out)
+	}
+	secondBytes, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(firstBytes, secondBytes) {
+		t.Error("snapshot bytes changed on corpus drift")
+	}
+	mu.Lock()
+	if len(submittedSHAs) != 2 || submittedSHAs[0] != submittedSHAs[1] || submittedSHAs[0] == "" {
+		t.Errorf("submitted candidate_sha256 = %v, want two identical non-empty SHAs", submittedSHAs)
+	}
+	mu.Unlock()
 }
