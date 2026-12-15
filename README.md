@@ -10,7 +10,7 @@ points.
   always apply, plus learned rules and per-workspace baselines mined from
   session history.
 - **One audit ledger** at `~/.local/share/agent-guardrails/events.jsonl`:
-  every check appends a `grade-forge`-compatible JSONL event (decision, rule,
+  every check appends a `gradeforge`-compatible JSONL event (decision, rule,
   reason, latency).
 - **Two harnesses**: an AGY plugin (`plugins/agy/`) and an OMP extension
   (`plugins/omp/`) both call the same `check` path, so a rule learned from OMP
