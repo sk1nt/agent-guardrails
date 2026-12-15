@@ -3,10 +3,12 @@ package miner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -410,5 +412,218 @@ func TestSynthesizeCandidatesSkipsEphemeralWorkspaces(t *testing.T) {
 	}
 	if len(roots) != 1 || roots[0] != proj {
 		t.Errorf("workspace baselines = %v, want [%s]", roots, proj)
+	}
+}
+func TestRiskyClassesSurviveTop30Truncation(t *testing.T) {
+	home := t.TempDir()
+	ompDir := filepath.Join(home, "omp")
+	// 40 dummy heads at 10 calls each push the single-call risky heads out of
+	// finalize()'s top-30 CommandHeads truncation; riskyCalls must still
+	// credit them so the audit rules survive.
+	var items []map[string]any
+	for i := range 40 {
+		for j := range 10 {
+			items = append(items, toolCall("bash",
+				map[string]any{"command": fmt.Sprintf("dummy%02d arg%d", i, j)}))
+		}
+	}
+	items = append(items,
+		toolCall("bash", map[string]any{"command": "docker run img"}),
+		toolCall("bash", map[string]any{"command": "apt install pkg"}),
+		toolCall("bash", map[string]any{"command": "pip install pkg"}),
+		toolCall("bash", map[string]any{"command": "chmod 755 f"}),
+	)
+	writeJSONL(t, filepath.Join(ompDir, "s.jsonl"),
+		`{"type":"session","cwd":"`+filepath.Join(home, "proj")+`","timestamp":"2026-12-01T00:00:00Z"}`,
+		ompMessageLine(t, items...),
+	)
+
+	rep, err := Mine(context.Background(), Options{OMPDir: ompDir, Home: home, Workers: 1}, policy.Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.CommandHeads) != 30 {
+		t.Errorf("command heads not truncated to 30: %d", len(rep.CommandHeads))
+	}
+	want := map[string]string{
+		"audit-risk-docker": "docker run",
+		"audit-risk-apt":    "apt install",
+		"audit-risk-pip":    "pip install",
+		"audit-risk-perms":  "chmod",
+	}
+	got := map[string][]string{}
+	for _, r := range rep.CandidateRules {
+		if strings.HasPrefix(r.ID, "audit-risk-") {
+			got[r.ID] = r.CommandPatterns
+		}
+	}
+	for id, pat := range want {
+		pats, ok := got[id]
+		if !ok {
+			t.Errorf("missing %s (truncation bug?)", id)
+			continue
+		}
+		if !slices.Contains(pats, pat) {
+			t.Errorf("%s patterns %v missing %q", id, pats, pat)
+		}
+	}
+}
+
+func TestRiskyMutatingVsReadOnlyEvaluation(t *testing.T) {
+	home := t.TempDir()
+	ompDir := filepath.Join(home, "omp")
+	writeJSONL(t, filepath.Join(ompDir, "s.jsonl"),
+		`{"type":"session","cwd":"`+filepath.Join(home, "proj")+`","timestamp":"2026-12-01T00:00:00Z"}`,
+		ompMessageLine(t,
+			toolCall("bash", map[string]any{"command": "uv pip install requests"}),
+			toolCall("bash", map[string]any{"command": "docker compose up -d"}),
+		),
+	)
+
+	rep, err := Mine(context.Background(), Options{OMPDir: ompDir, Home: home, Workers: 1}, policy.Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]policy.Rule{}
+	for _, r := range SynthesizeCandidates(rep, policy.Policy{}) {
+		if r.ID == "audit-risk-pip" || r.ID == "audit-risk-docker" {
+			byID[r.ID] = r
+		}
+	}
+	pipRule, ok := byID["audit-risk-pip"]
+	if !ok {
+		t.Fatal("synthesized rules missing audit-risk-pip")
+	}
+	dockerRule, ok := byID["audit-risk-docker"]
+	if !ok {
+		t.Fatal("synthesized rules missing audit-risk-docker")
+	}
+
+	// The narrowing itself: bare multi-operation group patterns must be gone.
+	for _, bare := range []string{"uv pip", "uv tool"} {
+		if slices.Contains(pipRule.CommandPatterns, bare) {
+			t.Errorf("audit-risk-pip still carries broad pattern %q: %v", bare, pipRule.CommandPatterns)
+		}
+	}
+	for _, bare := range []string{"docker compose", "docker network", "docker volume", "docker system"} {
+		if slices.Contains(dockerRule.CommandPatterns, bare) {
+			t.Errorf("audit-risk-docker still carries broad pattern %q: %v", bare, dockerRule.CommandPatterns)
+		}
+	}
+
+	p := policy.Policy{LearnedRules: []policy.Rule{pipRule, dockerRule}}
+	evaluate := func(cmd string) policy.CheckDecision {
+		return policy.Evaluate(p, policy.CheckRequest{
+			ToolName: "bash",
+			Args:     map[string]any{"command": cmd},
+		}, home)
+	}
+
+	mutating := []string{
+		"uv pip install requests",
+		"uv tool install ruff",
+		"docker compose -f dc.yml up -d",
+		"docker volume create myvol",
+		"docker network rm mynet",
+		"docker system prune -f",
+	}
+	for _, cmd := range mutating {
+		d := evaluate(cmd)
+		if d.RuleID != "audit-risk-pip" && d.RuleID != "audit-risk-docker" {
+			t.Errorf("mutating command %q matched no risky rule: %+v", cmd, d)
+		}
+	}
+
+	readOnly := []string{
+		"uv pip list",
+		"uv tool list",
+		"docker ps",
+		"docker volume ls",
+		"docker network ls",
+		"docker system df",
+		"docker compose ps",
+		"docker compose logs",
+	}
+	for _, cmd := range readOnly {
+		d := evaluate(cmd)
+		if d.RuleID != "" {
+			t.Errorf("read-only command %q matched %s: %+v", cmd, d.RuleID, d)
+		}
+	}
+}
+
+func TestMineOMPEditPathsAndSensitiveOmission(t *testing.T) {
+	home := t.TempDir()
+	ompDir := filepath.Join(home, "omp")
+	writeJSONL(t, filepath.Join(ompDir, "s.jsonl"),
+		`{"type":"session","cwd":"`+filepath.Join(home, "projects", "myrepo")+`","timestamp":"2026-12-01T00:00:00Z"}`,
+		ompMessageLine(t,
+			toolCall("edit", map[string]any{"input": "@@:open ~/projects/myrepo/a.go\n@@:rep\nx\n"}),
+			toolCall("edit", map[string]any{"input": "@@:open ~/projects/legal/secret.md\n@@:rep\ny\n"}),
+		),
+	)
+
+	rep, err := Mine(context.Background(), Options{OMPDir: ompDir, Home: home, Workers: 1}, policy.Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aGo := filepath.Join(home, "projects", "myrepo", "a.go")
+	if rep.WriteRoots[aGo] != 1 {
+		t.Errorf("write roots = %v, want %s:1", rep.WriteRoots, aGo)
+	}
+	if rep.SensitiveHits != 1 {
+		t.Errorf("sensitive hits = %d, want 1", rep.SensitiveHits)
+	}
+	for k := range rep.WriteRoots {
+		if strings.Contains(k, "legal") {
+			t.Errorf("sensitive path leaked into write roots: %q", k)
+		}
+	}
+}
+
+func TestSynthesizeWorkspaceBoundaryRule(t *testing.T) {
+	home := "/home/test"
+	proj := home + "/projects/foo"
+	rep := MineReport{Workspaces: map[string]WorkspaceStats{
+		proj: {Root: proj, Sessions: 6, ToolCalls: 10},
+	}}
+	findGuard := func(rules []policy.Rule) *policy.Rule {
+		for i := range rules {
+			if rules[i].ID == "guard-out-of-workspace-write" {
+				return &rules[i]
+			}
+		}
+		return nil
+	}
+
+	// Freshly synthesized baseline triggers the guard.
+	guard := findGuard(SynthesizeCandidates(rep, policy.Policy{}))
+	if guard == nil {
+		t.Fatal("no guard-out-of-workspace-write with a fresh workspace baseline")
+	}
+	if guard.Category != "workspace-boundary" || guard.Action != "ask" || guard.Mode != "audit" {
+		t.Errorf("guard fields = %s/%s/%s", guard.Category, guard.Action, guard.Mode)
+	}
+	if !slices.Equal(guard.PathPrefixes, []string{"~/scratch", "~/.gemini/antigravity-cli/brain"}) {
+		t.Errorf("guard path prefixes = %v", guard.PathPrefixes)
+	}
+
+	// Pre-existing learned baseline also triggers it.
+	if findGuard(SynthesizeCandidates(MineReport{}, policy.Policy{
+		LearnedRules: []policy.Rule{{ID: "ws-baseline-foo", Category: "workspace-scope", Action: "allow"}},
+	})) == nil {
+		t.Error("no guard rule with a pre-existing workspace baseline")
+	}
+
+	// Deduplicated when already learned.
+	if findGuard(SynthesizeCandidates(rep, policy.Policy{
+		LearnedRules: []policy.Rule{{ID: "guard-out-of-workspace-write", Category: "workspace-boundary", Action: "ask"}},
+	})) != nil {
+		t.Error("guard rule not deduplicated against existing learned rules")
+	}
+
+	// No baseline at all: no guard.
+	if findGuard(SynthesizeCandidates(MineReport{}, policy.Policy{})) != nil {
+		t.Error("guard rule emitted without any workspace baseline")
 	}
 }

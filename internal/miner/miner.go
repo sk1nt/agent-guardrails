@@ -91,18 +91,77 @@ var writeTools = map[string]bool{
 	"truncate": true, "sed": true, "patch": true,
 }
 
+// patchArgTools carry file paths inside a patch/directive body rather than a
+// dedicated path argument, so their targets are mined from the body text.
+var patchArgTools = map[string]bool{
+	"edit": true, "ast_edit": true, "apply_patch": true, "patch": true,
+}
+
 type riskyClass struct {
 	name  string
 	heads map[string]bool
+	// patterns are the mutating subcommand forms proposed as audit rules;
+	// heads stays for counting occurrences across the corpus.
+	patterns []string
 }
 
 var riskyClasses = []riskyClass{
-	{"systemctl", map[string]bool{"systemctl": true}},
-	{"apt", map[string]bool{"apt": true, "apt-get": true}},
-	{"pip", map[string]bool{"pip": true, "pip3": true, "uv": true}},
-	{"perms", map[string]bool{"chmod": true, "chown": true}},
-	{"fetch", map[string]bool{"curl": true, "wget": true}},
-	{"docker", map[string]bool{"docker": true}},
+	{
+		name:  "systemctl",
+		heads: map[string]bool{"systemctl": true},
+		patterns: []string{
+			"systemctl start", "systemctl stop", "systemctl restart",
+			"systemctl reload", "systemctl enable", "systemctl disable",
+			"systemctl mask", "systemctl unmask", "systemctl daemon-reload",
+			"systemctl edit", "systemctl set-property", "systemctl kill",
+		},
+	},
+	{
+		name:  "apt",
+		heads: map[string]bool{"apt": true, "apt-get": true},
+		patterns: []string{
+			"apt install", "apt remove", "apt purge", "apt upgrade",
+			"apt full-upgrade", "apt dist-upgrade", "apt autoremove",
+			"apt-get install", "apt-get remove", "apt-get purge",
+			"apt-get upgrade", "apt-get dist-upgrade", "apt-get autoremove",
+		},
+	},
+	{
+		name:  "pip",
+		heads: map[string]bool{"pip": true, "pip3": true, "uv": true},
+		patterns: []string{
+			"pip install", "pip uninstall", "pip3 install", "pip3 uninstall",
+			"uv pip install", "uv pip uninstall", "uv pip sync",
+			"uv add", "uv remove", "uv sync",
+			"uv tool install", "uv tool uninstall", "uv tool upgrade",
+		},
+	},
+	{
+		name:     "perms",
+		heads:    map[string]bool{"chmod": true, "chown": true},
+		patterns: []string{"chmod", "chown"},
+	},
+	{
+		name:     "fetch",
+		heads:    map[string]bool{"curl": true, "wget": true},
+		patterns: []string{"curl", "wget"},
+	},
+	{
+		name:  "docker",
+		heads: map[string]bool{"docker": true},
+		patterns: []string{
+			"docker run", "docker exec", "docker rm", "docker rmi",
+			"docker stop", "docker kill", "docker build", "docker push",
+			"docker pull",
+			"docker compose up", "docker compose down", "docker compose rm",
+			"docker compose start", "docker compose stop",
+			"docker compose restart", "docker compose build",
+			"docker network create", "docker network rm",
+			"docker network connect", "docker network disconnect",
+			"docker volume create", "docker volume rm", "docker volume prune",
+			"docker system prune",
+		},
+	},
 }
 
 var agyPathKeys = []string{"Path", "TargetFile", "DirectoryPath", "AbsolutePath", "Cwd"}
@@ -392,6 +451,27 @@ func (p *partial) toolCall(name string, args map[string]any, pathKeys []string, 
 			p.writeRoots[rp]++
 		} else {
 			p.readRoots[rp]++
+		}
+	}
+	if patchArgTools[name] {
+		// Patch/directive bodies carry their own file paths; mine them so
+		// edit/apply_patch targets land in write roots and sensitive hits.
+		for _, key := range []string{"input", "patch", "diff"} {
+			rawStr, ok := args[key].(string)
+			if !ok || rawStr == "" {
+				continue
+			}
+			for _, rawP := range policy.ExtractPatchPaths(rawStr) {
+				rp := policy.RealpathDeep(rawP, p.cwd, home)
+				if rp == "" {
+					continue
+				}
+				if isSensitive(rp, sens) {
+					p.sensitive++
+					continue
+				}
+				p.writeRoots[rp]++
+			}
 		}
 	}
 	for _, key := range cmdKeys {
@@ -694,11 +774,16 @@ func SynthesizeCandidates(report MineReport, existing policy.Policy) []policy.Ru
 		})
 	}
 
-	// Risky command classes observed in history.
+	// Risky command classes observed in history. finalize() truncates
+	// CommandHeads to the top 30, so prefer the exact full-corpus counts in
+	// riskyCalls; the CommandHeads fallback only serves synthetic reports
+	// built by unit tests that never ran Mine().
 	for _, cls := range riskyClasses {
-		calls := 0
-		for head := range cls.heads {
-			calls += report.CommandHeads[head]
+		calls := report.riskyCalls[cls.name]
+		if calls == 0 && len(report.riskyCalls) == 0 {
+			for head := range cls.heads {
+				calls += report.CommandHeads[head]
+			}
 		}
 		if calls == 0 {
 			continue
@@ -708,11 +793,8 @@ func SynthesizeCandidates(report MineReport, existing policy.Policy) []policy.Ru
 			continue
 		}
 		seen[id] = true
-		patterns := make([]string, 0, len(cls.heads))
-		for head := range cls.heads {
-			patterns = append(patterns, head)
-		}
-		sort.Strings(patterns)
+		// Copy: rule slices must not alias the package-level patterns.
+		patterns := append([]string(nil), cls.patterns...)
 		out = append(out, policy.Rule{
 			ID:              id,
 			Category:        "command-risk",
@@ -725,6 +807,41 @@ func SynthesizeCandidates(report MineReport, existing policy.Policy) []policy.Ru
 				Sessions: report.riskySessions[cls.name],
 				Calls:    calls,
 				Note:     "risky command class observed in corpus history",
+			},
+		})
+	}
+
+	// Workspace-boundary guard: emitted once any workspace baseline exists,
+	// whether synthesized above or already learned.
+	hasWorkspaceBaseline := false
+	for _, r := range existing.LearnedRules {
+		if r.Category == "workspace-scope" && r.Action == "allow" {
+			hasWorkspaceBaseline = true
+			break
+		}
+	}
+	if !hasWorkspaceBaseline {
+		for _, r := range out {
+			if r.Category == "workspace-scope" && r.Action == "allow" {
+				hasWorkspaceBaseline = true
+				break
+			}
+		}
+	}
+	const guardID = "guard-out-of-workspace-write"
+	if hasWorkspaceBaseline && !seen[guardID] {
+		seen[guardID] = true
+		out = append(out, policy.Rule{
+			ID:           guardID,
+			Category:     "workspace-boundary",
+			Action:       "ask",
+			Mode:         "audit",
+			PathPrefixes: []string{"~/scratch", "~/.gemini/antigravity-cli/brain"},
+			Reason:       "write target outside observed workspace baselines and ~/scratch",
+			Evidence: &policy.Evidence{
+				Sessions: report.AGYSessions + report.OMPSessions,
+				Calls:    report.TotalToolCalls,
+				Note:     "synthesized from observed workspace-scope baselines",
 			},
 		})
 	}

@@ -198,6 +198,157 @@ func TestCheckOMP(t *testing.T) {
 	}
 }
 
+func TestCheckAuditMatchedTargets(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	eventsPath := filepath.Join(home, "events.jsonl")
+	policyPath := filepath.Join(home, "policy.json")
+	policyJSON := `{
+	"version": 1,
+	"mode": "audit",
+	"hard_gates": [],
+	"learned_rules": [
+		{
+			"id": "learned-curl",
+			"category": "network",
+			"action": "ask",
+			"mode": "audit",
+			"command_patterns": ["curl"],
+			"reason": "curl seen in corpus"
+		}
+	]
+}`
+	if err := os.WriteFile(policyPath, []byte(policyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"check", "--harness", "omp", "--policy", policyPath, "--events", eventsPath}
+
+	decide := func(t *testing.T, stdin string) map[string]any {
+		t.Helper()
+		code, out, errOut := runCLI(t, args, stdin)
+		if code != 0 {
+			t.Fatalf("check omp exit = %d (stderr: %s)", code, errOut)
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(out), &m); err != nil {
+			t.Fatalf("decode %q: %v", out, err)
+		}
+		want := map[string]bool{"decision": true, "effective_decision": true, "rule_id": true, "category": true, "reason": true, "audit_only": true}
+		if len(m) != len(want) {
+			t.Errorf("output keys = %d, want %d: %v", len(m), len(want), m)
+		}
+		for k := range want {
+			if _, ok := m[k]; !ok {
+				t.Errorf("missing key %q in %v", k, m)
+			}
+		}
+		return m
+	}
+
+	// Unmatched ls call: allow, and the event line carries no matched_targets.
+	decide(t, `{"toolName":"bash","args":{"command":"ls"},"cwd":"`+home+`","sessionId":"s1","interactive":false}`)
+	data, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "matched_targets") {
+		t.Fatalf("allow event emitted matched_targets: %s", data)
+	}
+
+	// curl call matches the audit-mode learned rule: matched_targets is
+	// written, the bearer secret leaks nowhere, stdout keeps the 6 keys.
+	m := decide(t, `{"toolName":"bash","args":{"command":"curl -H \"Authorization: Bearer secret1234567890\" https://x"},"cwd":"`+home+`","sessionId":"s2","interactive":false}`)
+	if m["decision"] != "ask" || m["effective_decision"] != "allow" || m["audit_only"] != true {
+		t.Errorf("curl decision = %v, want ask/allow/audit_only", m)
+	}
+	if m["rule_id"] != "learned-curl" {
+		t.Errorf("rule_id = %v, want learned-curl", m["rule_id"])
+	}
+	data, err = os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("events = %d lines, want 2", len(lines))
+	}
+	var ev audit.Event
+	if err := json.Unmarshal([]byte(lines[1]), &ev); err != nil {
+		t.Fatalf("parse event: %v", err)
+	}
+	if len(ev.MatchedTargets) == 0 {
+		t.Fatalf("event missing matched_targets: %s", lines[1])
+	}
+	if strings.Contains(string(data), "secret1234567890") {
+		t.Fatalf("secret leaked in events.jsonl: %s", data)
+	}
+}
+func TestCheckAuditRedactsSecretCrossingCutoff(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	eventsPath := filepath.Join(home, "events.jsonl")
+	policyPath := filepath.Join(home, "policy.json")
+	policyJSON := `{
+	"version": 1,
+	"mode": "audit",
+	"hard_gates": [],
+	"learned_rules": [
+		{
+			"id": "learned-curl",
+			"category": "network",
+			"action": "ask",
+			"mode": "audit",
+			"command_patterns": ["curl"],
+			"reason": "curl seen in corpus"
+		}
+	]
+}`
+	if err := os.WriteFile(policyPath, []byte(policyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"check", "--harness", "omp", "--policy", policyPath, "--events", eventsPath}
+
+	// A >130-char curl command whose token= secret starts at index 100 and
+	// crosses the 120-rune truncation cutoff. No & ; | characters: they
+	// would split the command into separate segments.
+	cmd := "curl -sS https://example.com/api/v1/items//0123456789/0123456789/0123456789/0123456789/0123456789/a/token=0123456789abcdef0123456789abcdef012345"
+	if len(cmd) <= 130 {
+		t.Fatalf("command length = %d, want > 130", len(cmd))
+	}
+	if idx := strings.Index(cmd, "token=0123"); idx != 100 {
+		t.Fatalf("secret starts at index %d, want 100", idx)
+	}
+	stdin := `{"toolName":"bash","args":{"command":"` + cmd + `"},"cwd":"` + home + `","sessionId":"s1","interactive":false}`
+	code, _, errOut := runCLI(t, args, stdin)
+	if code != 0 {
+		t.Fatalf("check omp exit = %d (stderr: %s)", code, errOut)
+	}
+	data, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("events = %d lines, want 1", len(lines))
+	}
+	var ev audit.Event
+	if err := json.Unmarshal([]byte(lines[0]), &ev); err != nil {
+		t.Fatalf("parse event: %v", err)
+	}
+	found := false
+	for _, mt := range ev.MatchedTargets {
+		if strings.Contains(mt, "token=[REDACTED]") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("matched_targets missing token=[REDACTED]: %+v", ev.MatchedTargets)
+	}
+	if strings.Contains(string(data), "0123456789abcdef") {
+		t.Fatalf("secret leaked in events.jsonl: %s", data)
+	}
+}
+
 func TestStatus(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

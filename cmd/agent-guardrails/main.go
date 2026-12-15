@@ -303,6 +303,11 @@ func runCheck(args []string, stdin io.Reader, home string, stdout, stderr io.Wri
 		Reason:            d.Reason,
 		LatencyMS:         latency,
 	}
+	// Only non-allow decisions with matched targets carry them; plain
+	// allow events stay compact.
+	if d.Decision != "allow" && len(d.MatchedTargets) > 0 {
+		ev.MatchedTargets = d.MatchedTargets
+	}
 	if err := audit.NewLogger(*eventsPath).Append(ev); err != nil {
 		if *harness == "agy" {
 			return agyFailClosed(stdout, stderr, fmt.Sprintf("audit log write failed: %v", err))

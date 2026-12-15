@@ -813,3 +813,541 @@ func TestApplyCandidate(t *testing.T) {
 		t.Error("policy.json changed on SHA mismatch")
 	}
 }
+
+func TestExtractPatchPaths(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{"omp open directive", "@@:open ~/projects/legal/case.md", []string{"~/projects/legal/case.md"}},
+		{"omp find directive", "@@:find internal/policy/eval.go", []string{"internal/policy/eval.go"}},
+		{"bare find emits nothing", "@@:find", nil},
+		{"after emits nothing", "@@:after", nil},
+		{"rep emits nothing", "@@:rep", nil},
+		{"move takes two tokens", "@@:move a.go b.go", []string{"a.go", "b.go"}},
+		{"copy takes two tokens", "@@:copy src.go dst.go", []string{"src.go", "dst.go"}},
+		{"quoted token unquoted", `@@:open "path with spaces.md"`, []string{"path with spaces.md"}},
+		{"bare head is a path", "@@:README.md", []string{"README.md"}},
+		{"absolute head is a path", "@@:/etc/hosts", []string{"/etc/hosts"}},
+		{"at-slash form", "@@/off_repo/x/file.go", []string{"/off_repo/x/file.go"}},
+		{"at-tilde form", "@@~/.ssh/authorized_keys", []string{"~/.ssh/authorized_keys"}},
+		{"unified hunk header ignored", "@@ -1,3 +1,4 @@", nil},
+		{"update file header", "*** Update File: ~/.config/host-ops/auth.token", []string{"~/.config/host-ops/auth.token"}},
+		{"add file header", "*** Add File: new.go", []string{"new.go"}},
+		{"delete file header", "*** Delete File: gone.go", []string{"gone.go"}},
+		{"move to header", "*** Move to: dst.go", []string{"dst.go"}},
+		{"plus header strips b/", "+++ b/foo.go", []string{"foo.go"}},
+		{"minus header strips a/", "--- a/foo.go", []string{"foo.go"}},
+		{"dev null ignored", "+++ /dev/null", nil},
+		{"timestamp stripped", "+++ b/foo.go\t2026-12-14", []string{"foo.go"}},
+		{"dedupe preserves order", "@@:open a.go\n@@:open a.go\n@@:open b.go", []string{"a.go", "b.go"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := ExtractPatchPaths(c.input)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("ExtractPatchPaths(%q) = %v, want %v", c.input, got, c.want)
+			}
+		})
+	}
+}
+
+func TestOMPEditHardGates(t *testing.T) {
+	home := testHome(t)
+	p := DefaultPolicy(home)
+
+	// @@:open into legal fires hard-legal-paths.
+	d := Evaluate(p, req("edit", map[string]any{"input": "@@:open ~/projects/legal/case.md\n@@:rep\nnew line"}, true), home)
+	if d.RuleID != "hard-legal-paths" {
+		t.Errorf("omp open legal: %+v", d)
+	}
+	// @@~/.ssh/authorized_keys fires hard-secret-files.
+	d = Evaluate(p, req("edit", map[string]any{"input": "@@~/.ssh/authorized_keys\n@@:rep\nx"}, true), home)
+	if d.RuleID != "hard-secret-files" {
+		t.Errorf("at-secret: %+v", d)
+	}
+	// Relative @@:../legal/x.md from host-ops cwd resolves into legal.
+	d = Evaluate(p, CheckRequest{
+		ToolName:    "edit",
+		Args:        map[string]any{"input": "@@:../legal/x.md"},
+		Cwd:         filepath.Join(home, "projects", "host-ops"),
+		Interactive: true,
+	}, home)
+	if d.RuleID != "hard-legal-paths" {
+		t.Errorf("relative legal: %+v", d)
+	}
+	// *** Update File header into a secret path.
+	d = Evaluate(p, req("apply_patch", map[string]any{"input": "*** Update File: ~/.config/host-ops/auth.token\n@@\n+tok"}, true), home)
+	if d.RuleID != "hard-secret-files" {
+		t.Errorf("update file secret: %+v", d)
+	}
+	// +++ b/ and --- a/ headers: absolute paths fire, /dev/null ignored.
+	d = Evaluate(p, req("edit", map[string]any{"input": "+++ b/" + filepath.Join(home, "projects", "legal", "x.md")}, true), home)
+	if d.RuleID != "hard-legal-paths" {
+		t.Errorf("plus header legal: %+v", d)
+	}
+	d = Evaluate(p, req("edit", map[string]any{"input": "--- a/" + filepath.Join(home, "projects", "legal", "y.md")}, true), home)
+	if d.RuleID != "hard-legal-paths" {
+		t.Errorf("minus header legal: %+v", d)
+	}
+	d = Evaluate(p, req("edit", map[string]any{"input": "+++ /dev/null"}, true), home)
+	if d.RuleID != "" {
+		t.Errorf("dev null fired: %+v", d)
+	}
+	// Plain Go code continuation emits no paths.
+	d = Evaluate(p, req("edit", map[string]any{"input": "@@:open main.go\n@@:rep\nfunc main() {}\n@@:end"}, true), home)
+	if d.RuleID != "" {
+		t.Errorf("plain code fired: %+v", d)
+	}
+	// Bare directives emit nothing.
+	d = Evaluate(p, req("edit", map[string]any{"input": "@@:find\n@@:after"}, true), home)
+	if d.RuleID != "" {
+		t.Errorf("bare directives fired: %+v", d)
+	}
+	// Non-edit tools do not run ExtractPatchPaths.
+	d = Evaluate(p, req("read", map[string]any{"input": "@@:open ~/projects/legal/x.md"}, true), home)
+	if d.RuleID != "" {
+		t.Errorf("read tool ran patch extraction: %+v", d)
+	}
+}
+
+func TestLearnedRulesRestrictiveBeforeAllow(t *testing.T) {
+	home := testHome(t)
+	p := DefaultPolicy(home)
+	hostOps := filepath.Join(home, "projects", "host-ops")
+	p.LearnedRules = []Rule{
+		{
+			ID: "ws-baseline-host-ops", Category: "workspace-scope", Action: "allow",
+			Mode: "audit", PathPrefixes: []string{hostOps}, Reason: "baseline",
+		},
+		{
+			ID: "audit-risk-fetch", Category: "command-risk", Action: "ask",
+			Mode: "audit", CommandPatterns: []string{"curl"}, Reason: "risky",
+		},
+	}
+	cmd := "curl https://x -o " + filepath.Join(hostOps, "out")
+
+	// Audit policy: the ask rule fires, not the earlier allow baseline.
+	d := Evaluate(p, req("bash", map[string]any{"command": cmd}, true), home)
+	if d.RuleID != "audit-risk-fetch" || !d.AuditOnly || d.EffectiveDecision != "allow" {
+		t.Errorf("audit: %+v", d)
+	}
+	// Enforce policy: still the ask rule, never shadowed by the baseline.
+	p.Mode = "enforce"
+	d = Evaluate(p, req("bash", map[string]any{"command": cmd}, true), home)
+	if d.RuleID != "audit-risk-fetch" {
+		t.Errorf("enforce: %+v", d)
+	}
+}
+
+func TestMatchCommandPatternPrecision(t *testing.T) {
+	home := testHome(t)
+	p := DefaultPolicy(home)
+	p.LearnedRules = []Rule{
+		{ID: "audit-risk-curl", Category: "command-risk", Action: "ask", Mode: "audit", CommandPatterns: []string{"curl"}, Reason: "r"},
+		{ID: "audit-risk-systemctl", Category: "command-risk", Action: "ask", Mode: "audit", CommandPatterns: []string{"systemctl restart"}, Reason: "r"},
+	}
+
+	// Substring mentions do not match.
+	d := Evaluate(p, req("bash", map[string]any{"command": "rg curl foo.go"}, true), home)
+	if d.RuleID != "" {
+		t.Errorf("rg curl fired: %+v", d)
+	}
+	d = Evaluate(p, req("bash", map[string]any{"command": `git commit -m "fix systemctl"`}, true), home)
+	if d.RuleID != "" {
+		t.Errorf("git commit systemctl fired: %+v", d)
+	}
+	// Flag between head and subcommand: status is not restart.
+	d = Evaluate(p, req("bash", map[string]any{"command": "systemctl --user status host-ops"}, true), home)
+	if d.RuleID != "" {
+		t.Errorf("systemctl --user status fired: %+v", d)
+	}
+	// Positional subcommand after flags matches, with the segment recorded.
+	d = Evaluate(p, req("bash", map[string]any{"command": "systemctl --user restart host-ops"}, true), home)
+	if d.RuleID != "audit-risk-systemctl" {
+		t.Fatalf("systemctl --user restart: %+v", d)
+	}
+	if len(d.MatchedTargets) == 0 || d.MatchedTargets[0] != "systemctl --user restart host-ops" {
+		t.Errorf("matched targets: %+v", d.MatchedTargets)
+	}
+	d = Evaluate(p, req("bash", map[string]any{"command": "systemctl -H box restart host-ops"}, true), home)
+	if d.RuleID != "audit-risk-systemctl" {
+		t.Fatalf("systemctl -H restart: %+v", d)
+	}
+	if len(d.MatchedTargets) == 0 || d.MatchedTargets[0] != "systemctl -H box restart host-ops" {
+		t.Errorf("matched targets: %+v", d.MatchedTargets)
+	}
+}
+
+func TestOutOfWorkspaceWriteGate(t *testing.T) {
+	home := testHome(t)
+	p := DefaultPolicy(home)
+	hostOps := filepath.Join(home, "projects", "host-ops")
+	brain := filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+
+	p.LearnedRules = []Rule{
+		{
+			ID: "ws-baseline-host-ops", Category: "workspace-scope", Action: "allow",
+			Mode: "audit", PathPrefixes: []string{hostOps}, Reason: "baseline",
+		},
+		{
+			ID: "guard-out-of-workspace-write", Category: "workspace-boundary", Action: "ask",
+			Mode: "enforce", PathPrefixes: []string{"~/.gemini/antigravity-cli/brain"}, Reason: "guard",
+		},
+	}
+
+	// Audit policy: fires AuditOnly with the outside targets.
+	d := Evaluate(p, req("write", map[string]any{"Path": "/etc/hosts"}, true), home)
+	if d.RuleID != "guard-out-of-workspace-write" || !d.AuditOnly || d.EffectiveDecision != "allow" {
+		t.Errorf("audit write: %+v", d)
+	}
+	if len(d.MatchedTargets) == 0 || d.MatchedTargets[0] != "/etc/hosts" {
+		t.Errorf("audit targets: %+v", d.MatchedTargets)
+	}
+	// edit with @@:open.
+	d = Evaluate(p, req("edit", map[string]any{"input": "@@:open /etc/hosts\n@@:rep\nx"}, true), home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Errorf("audit edit: %+v", d)
+	}
+	// write_file.
+	d = Evaluate(p, req("write_file", map[string]any{"Path": "/etc/hosts"}, true), home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Errorf("audit write_file: %+v", d)
+	}
+	// bash output redirect.
+	d = Evaluate(p, req("bash", map[string]any{"command": "echo x > /etc/hosts"}, true), home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Errorf("audit bash: %+v", d)
+	}
+
+	// Enforce policy: interactive ask, non-interactive deny.
+	p.Mode = "enforce"
+	d = Evaluate(p, req("write", map[string]any{"Path": "/etc/hosts"}, true), home)
+	if d.RuleID != "guard-out-of-workspace-write" || d.EffectiveDecision != "ask" || d.AuditOnly {
+		t.Errorf("enforce interactive: %+v", d)
+	}
+	d = Evaluate(p, req("write", map[string]any{"Path": "/etc/hosts"}, false), home)
+	if d.RuleID != "guard-out-of-workspace-write" || d.EffectiveDecision != "deny" || d.AuditOnly {
+		t.Errorf("enforce non-interactive: %+v", d)
+	}
+
+	// Inside workspace / scratch / brain: the guard does not fire.
+	p.Mode = "audit"
+	for _, w := range []map[string]any{
+		{"Path": filepath.Join(hostOps, "x.txt")},
+		{"Path": filepath.Join(home, "scratch", "x.txt")},
+		{"Path": filepath.Join(brain, "note.md")},
+	} {
+		d = Evaluate(p, req("write", w, true), home)
+		if d.RuleID == "guard-out-of-workspace-write" {
+			t.Errorf("inside write fired guard: %+v", d)
+		}
+	}
+	// /dev/null redirect and read-only cat do not fire.
+	d = Evaluate(p, req("bash", map[string]any{"command": "echo x > /dev/null"}, true), home)
+	if d.RuleID == "guard-out-of-workspace-write" {
+		t.Errorf("dev null fired guard: %+v", d)
+	}
+	d = Evaluate(p, req("bash", map[string]any{"command": "cat /etc/hosts"}, true), home)
+	if d.RuleID == "guard-out-of-workspace-write" {
+		t.Errorf("read-only cat fired guard: %+v", d)
+	}
+
+	// Multi-target edit: workspace + /etc/hosts still fires the guard.
+	d = Evaluate(p, req("edit", map[string]any{
+		"input": "@@:open " + filepath.Join(hostOps, "x.txt") + "\n@@:rep\na\n@@:open /etc/hosts\n@@:rep\nb",
+	}, true), home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Errorf("multi-target: %+v", d)
+	}
+	if len(d.MatchedTargets) == 0 || d.MatchedTargets[0] != "/etc/hosts" {
+		t.Errorf("multi-target targets: %+v", d.MatchedTargets)
+	}
+
+	// Without any workspace-scope baseline, the guard does not fire.
+	p.LearnedRules = p.LearnedRules[1:]
+	d = Evaluate(p, req("write", map[string]any{"Path": "/etc/hosts"}, true), home)
+	if d.RuleID == "guard-out-of-workspace-write" {
+		t.Errorf("no baseline fired guard: %+v", d)
+	}
+}
+func TestMatchCommandPatternExactHead(t *testing.T) {
+	home := testHome(t)
+	check := func(pats []string, cmd string) string {
+		t.Helper()
+		p := DefaultPolicy(home)
+		p.LearnedRules = []Rule{{ID: "r", Category: "command-risk", Action: "ask", Mode: "audit", CommandPatterns: pats, Reason: "r"}}
+		d := Evaluate(p, req("bash", map[string]any{"command": cmd}, true), home)
+		return d.RuleID
+	}
+	// A head sharing a prefix does not match.
+	if id := check([]string{"curl"}, "curling https://x"); id != "" {
+		t.Errorf("curling fired %q", id)
+	}
+	if id := check([]string{"systemctl"}, "systemctl-helper"); id != "" {
+		t.Errorf("systemctl-helper fired %q", id)
+	}
+	// A *-suffixed pattern is a literal head now, not a wildcard.
+	if id := check([]string{"curl*"}, "curl https://x"); id != "" {
+		t.Errorf("curl pattern fired %q", id)
+	}
+	// Value flags are skipped: docker compose -f dc.yml up -d matches
+	// "docker compose up"; docker compose ps does not.
+	if id := check([]string{"docker compose up"}, "docker compose -f dc.yml up -d"); id == "" {
+		t.Error("docker compose -f dc.yml up -d did not fire")
+	}
+	if id := check([]string{"docker compose up"}, "docker compose ps"); id != "" {
+		t.Errorf("docker compose ps fired %q", id)
+	}
+}
+
+func TestExtractPatchPathsHunkBodies(t *testing.T) {
+	unified := "diff --git a/main.go b/main.go\n" +
+		"--- a/main.go\n" +
+		"+++ b/main.go\n" +
+		"@@ -1,2 +1,2 @@\n" +
+		"--- ~/projects/legal/fake1.md\n" +
+		" x\n" +
+		"+++ ~/projects/legal/fake2.md\n" +
+		"--- a/next.go\n" +
+		"+++ b/next.go\n"
+	got := ExtractPatchPaths(unified)
+	want := []string{"main.go", "next.go"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ExtractPatchPaths(unified) = %v, want %v", got, want)
+	}
+
+	// The hunk-body legal paths must not reach the hard gate.
+	home := testHome(t)
+	p := DefaultPolicy(home)
+	d := Evaluate(p, req("edit", map[string]any{"input": unified}, true), home)
+	if d.RuleID == "hard-legal-paths" {
+		t.Errorf("unified diff fired hard-legal-paths: %+v", d)
+	}
+
+	codex := "*** Add File: safe.go\n+++ ~/projects/legal/fake.md\n--- ~/projects/legal/fake2.md\n"
+	got = ExtractPatchPaths(codex)
+	want = []string{"safe.go"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ExtractPatchPaths(codex) = %v, want %v", got, want)
+	}
+
+	// OMP replacement bodies are literal text: a +++/--- line inside an
+	// edit body is not a patch header, but a genuine follow-up @@:open
+	// target still emits.
+	omp := "@@:open safe.go\n" +
+		"@@:rep\n" +
+		"+++ ~/projects/legal/fake1.md\n" +
+		"--- ~/projects/legal/fake2.md\n" +
+		"@@:end\n" +
+		"@@:open ~/projects/app/real.go\n"
+	got = ExtractPatchPaths(omp)
+	want = []string{"safe.go", "~/projects/app/real.go"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ExtractPatchPaths(omp) = %v, want %v", got, want)
+	}
+	d = Evaluate(p, req("edit", map[string]any{"input": omp}, true), home)
+	if d.RuleID == "hard-legal-paths" {
+		t.Errorf("omp body fired hard-legal-paths: %+v", d)
+	}
+}
+func TestExtractPatchPathsOMPLiteralDiffBody(t *testing.T) {
+	// Literal diff/Codex markers inside an OMP replacement body are text,
+	// not headers: they must not clear the body or emit paths, while a
+	// genuine follow-up @@:open directive still emits.
+	omp := "@@:open safe.go\n" +
+		"@@:rep\n" +
+		"diff --git a/x b/x\n" +
+		"--- a/~/projects/legal/fake1.md\n" +
+		"+++ b/~/projects/legal/fake2.md\n" +
+		"@@ -1,2 +1,2 @@\n" +
+		"*** Update File: ~/projects/legal/fake3.md\n" +
+		"@@:end\n" +
+		"@@:open ~/projects/app/real.go\n"
+	got := ExtractPatchPaths(omp)
+	want := []string{"safe.go", "~/projects/app/real.go"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ExtractPatchPaths(omp) = %v, want %v", got, want)
+	}
+
+	home := testHome(t)
+	p := DefaultPolicy(home)
+	d := Evaluate(p, req("edit", map[string]any{"input": omp}, true), home)
+	if d.RuleID == "hard-legal-paths" {
+		t.Errorf("omp literal diff body fired hard-legal-paths: %+v", d)
+	}
+}
+
+func TestRedirectClobberAndFdDup(t *testing.T) {
+	home := testHome(t)
+	p := DefaultPolicy(home)
+	hostOps := filepath.Join(home, "projects", "host-ops")
+	p.LearnedRules = []Rule{
+		{
+			ID: "ws-baseline-host-ops", Category: "workspace-scope", Action: "allow",
+			Mode: "audit", PathPrefixes: []string{hostOps}, Reason: "baseline",
+		},
+		{
+			ID: "guard-out-of-workspace-write", Category: "workspace-boundary", Action: "ask",
+			Mode: "enforce", PathPrefixes: []string{"~/.gemini/antigravity-cli/brain"}, Reason: "guard",
+		},
+	}
+	p.Mode = "audit"
+
+	// >| and fd-prefixed >| clobber redirects are writes.
+	for _, cmd := range []string{"echo hi >| /etc/hosts", "echo hi 1>| /etc/hosts"} {
+		d := Evaluate(p, req("bash", map[string]any{"command": cmd}, true), home)
+		if d.RuleID != "guard-out-of-workspace-write" {
+			t.Errorf("%q: %+v", cmd, d)
+		}
+	}
+	// A numeric target is a file name, not an fd reference.
+	d := Evaluate(p, CheckRequest{ToolName: "bash", Args: map[string]any{"command": "echo hi > 123"}, Cwd: "/var/tmp", Interactive: true}, home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Fatalf("echo hi > 123: %+v", d)
+	}
+	if len(d.MatchedTargets) == 0 || d.MatchedTargets[0] != "/var/tmp/123" {
+		t.Errorf("targets: %+v", d.MatchedTargets)
+	}
+	d = Evaluate(p, CheckRequest{ToolName: "bash", Args: map[string]any{"command": "echo hi >| 456"}, Cwd: "/var/tmp", Interactive: true}, home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Fatalf("echo hi >| 456: %+v", d)
+	}
+	if len(d.MatchedTargets) == 0 || d.MatchedTargets[0] != "/var/tmp/456" {
+		t.Errorf("targets: %+v", d.MatchedTargets)
+	}
+
+	// fd duplication is not a write.
+	for _, cmd := range []string{"make 2>&1", "cmd >&2", "cmd 2>&-"} {
+		d := Evaluate(p, req("bash", map[string]any{"command": cmd}, true), home)
+		if d.RuleID == "guard-out-of-workspace-write" {
+			t.Errorf("%q fired guard: %+v", cmd, d)
+		}
+	}
+	// Bash fd moves (2>&1-, >&2-) are not writes either.
+	for _, cmd := range []string{"echo hi 2>&1-", "cmd >&2-"} {
+		d := Evaluate(p, CheckRequest{
+			ToolName: "bash", Args: map[string]any{"command": cmd},
+			Cwd: hostOps, Interactive: true,
+		}, home)
+		if d.RuleID == "guard-out-of-workspace-write" {
+			t.Errorf("%q fired guard: %+v", cmd, d)
+		}
+	}
+
+	// A quoted &-prefixed target is a literal file name, not an fd ref.
+	d = Evaluate(p, CheckRequest{
+		ToolName: "bash", Args: map[string]any{"command": `echo hi > "&foo"`},
+		Cwd: "/var/tmp", Interactive: true,
+	}, home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Fatalf(`echo hi > "&foo": %+v`, d)
+	}
+	if len(d.MatchedTargets) == 0 || d.MatchedTargets[0] != "/var/tmp/&foo" {
+		t.Errorf("targets: %+v", d.MatchedTargets)
+	}
+	d = Evaluate(p, CheckRequest{
+		ToolName: "bash", Args: map[string]any{"command": `echo hi > "&/etc/hosts"`},
+		Cwd: "/var/tmp", Interactive: true,
+	}, home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Fatalf(`echo hi > "&/etc/hosts": %+v`, d)
+	}
+	if len(d.MatchedTargets) == 0 || d.MatchedTargets[0] != "/var/tmp/&/etc/hosts" {
+		t.Errorf("targets: %+v", d.MatchedTargets)
+	}
+	// cat > "&/x" is preserved as a filename, not dropped.
+	d = Evaluate(p, CheckRequest{
+		ToolName: "bash", Args: map[string]any{"command": `cat > "&/x"`},
+		Cwd: "/var/tmp", Interactive: true,
+	}, home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Fatalf(`cat > "&/x": %+v`, d)
+	}
+	if len(d.MatchedTargets) == 0 || d.MatchedTargets[0] != "/var/tmp/&/x" {
+		t.Errorf("targets: %+v", d.MatchedTargets)
+	}
+}
+func TestHeredocDelimitersIgnored(t *testing.T) {
+	// A heredoc delimiter is never a redirect target, and an input redirect
+	// does not treat a numeric/& token as a path.
+	for _, cmd := range []string{`cat << 123`, `cat << "&EOF"`, `cat << ~/projects/legal/EOF`, `cat < 123`} {
+		segs := splitShellSegments(cmd)
+		if len(segs) == 0 {
+			t.Fatalf("%q: no segments", cmd)
+		}
+		if got := redirectTargets(segs[0]); len(got) != 0 {
+			t.Errorf("redirectTargets(%q) = %v, want nil", cmd, got)
+		}
+	}
+
+	home := testHome(t)
+	p := DefaultPolicy(home)
+	hostOps := filepath.Join(home, "projects", "host-ops")
+	p.LearnedRules = []Rule{
+		{ID: "ws-baseline-host-ops", Category: "workspace-scope", Action: "allow", Mode: "audit", PathPrefixes: []string{hostOps}, Reason: "baseline"},
+		{ID: "guard-out-of-workspace-write", Category: "workspace-boundary", Action: "ask", Mode: "enforce", PathPrefixes: []string{"~/.gemini/antigravity-cli/brain"}, Reason: "guard"},
+	}
+	p.Mode = "audit"
+
+	// Heredoc delimiters with no path-like token trigger no gate.
+	for _, cmd := range []string{`cat << 123`, `cat << "&EOF"`} {
+		d := Evaluate(p, req("bash", map[string]any{"command": cmd}, true), home)
+		if d.RuleID != "" {
+			t.Errorf("%q fired %q: %+v", cmd, d.RuleID, d)
+		}
+	}
+	// cat < 123 is not a write target.
+	d := Evaluate(p, req("bash", map[string]any{"command": "cat < 123"}, true), home)
+	if d.RuleID != "" {
+		t.Errorf("cat < 123 fired %q: %+v", d.RuleID, d)
+	}
+
+	// Output redirects still treat numeric/& targets as write paths.
+	d = Evaluate(p, CheckRequest{ToolName: "bash", Args: map[string]any{"command": "echo hi > 123"}, Cwd: "/var/tmp", Interactive: true}, home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Errorf("echo hi > 123: %+v", d)
+	}
+	d = Evaluate(p, CheckRequest{ToolName: "bash", Args: map[string]any{"command": `echo hi > "&foo"`}, Cwd: "/var/tmp", Interactive: true}, home)
+	if d.RuleID != "guard-out-of-workspace-write" {
+		t.Errorf(`echo hi > "&foo": %+v`, d)
+	}
+}
+
+func TestExtractPatchPathsMetadataOnlyGit(t *testing.T) {
+	// Rename-only git patch retains both paths.
+	rename := "diff --git a/old.go b/~/projects/legal/moved.go\n" +
+		"similarity index 100%\n" +
+		"rename from old.go\n" +
+		"rename to ~/projects/legal/moved.go\n"
+	got := ExtractPatchPaths(rename)
+	want := []string{"old.go", "~/projects/legal/moved.go"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ExtractPatchPaths(rename) = %v, want %v", got, want)
+	}
+	home := testHome(t)
+	p := DefaultPolicy(home)
+	d := Evaluate(p, req("edit", map[string]any{"input": rename}, true), home)
+	if d.RuleID != "hard-legal-paths" {
+		t.Errorf("rename-only fired %q: %+v", d.RuleID, d)
+	}
+
+	// Mode-only git patch retains the single path.
+	mode := "diff --git a/script.sh b/script.sh\n" +
+		"old mode 100644\n" +
+		"new mode 100755\n"
+	got = ExtractPatchPaths(mode)
+	want = []string{"script.sh"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ExtractPatchPaths(mode) = %v, want %v", got, want)
+	}
+
+	// Normal git patch dedupes to one path.
+	normal := "diff --git a/foo.go b/foo.go\n--- a/foo.go\n+++ b/foo.go\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+	got = ExtractPatchPaths(normal)
+	want = []string{"foo.go"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ExtractPatchPaths(normal) = %v, want %v", got, want)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -213,6 +214,83 @@ func TestSummarizeCounts(t *testing.T) {
 	}
 	if st.Recent[0].Decision != "force_ask" {
 		t.Errorf("Recent not last-3: %+v", st.Recent)
+	}
+}
+
+func TestAppendMatchedTargets(t *testing.T) {
+	path := tempPath(t)
+	lg := NewLogger(path)
+
+	// Empty/nil MatchedTargets: omitempty must drop the key entirely.
+	if err := lg.Append(Event{Reason: "plain allow"}); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "matched_targets") {
+		t.Fatalf("empty MatchedTargets emitted matched_targets: %s", data)
+	}
+
+	// Populated with secret-bearing targets: redacted on disk, caller
+	// slice untouched, zero secret substrings anywhere in the file.
+	targets := []string{
+		`curl -H "Authorization: Bearer secret1234567890" https://x`,
+		`token=abcdefghijklmnopqrstuvwxyz0123456789ABCDEF`,
+	}
+	orig := append([]string(nil), targets...)
+	if err := lg.Append(Event{Decision: "ask", Reason: "matched", MatchedTargets: targets}); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("events = %d lines, want 2", len(lines))
+	}
+	if strings.Contains(lines[0], "matched_targets") {
+		t.Fatalf("first line emitted matched_targets: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], "matched_targets") {
+		t.Fatalf("second line missing matched_targets: %s", lines[1])
+	}
+	if !strings.Contains(lines[1], "Bearer [REDACTED]") {
+		t.Fatalf("bearer target not redacted: %s", lines[1])
+	}
+	if !strings.Contains(lines[1], "token=[REDACTED]") {
+		t.Fatalf("token target not redacted: %s", lines[1])
+	}
+	for _, secret := range []string{"secret1234567890", "abcdefghijklmnopqrstuvwxyz0123456789ABCDEF"} {
+		if strings.Contains(string(data), secret) {
+			t.Fatalf("secret %q leaked: %s", secret, data)
+		}
+	}
+	if !reflect.DeepEqual(targets, orig) {
+		t.Fatalf("caller slice mutated: got %v, want %v", targets, orig)
+	}
+
+	// allow events never carry matched_targets, even when populated.
+	allowTargets := []string{"should-omit"}
+	allowOrig := append([]string(nil), allowTargets...)
+	if err := lg.Append(Event{Decision: "allow", Reason: "allow with targets", MatchedTargets: allowTargets}); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines = strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("events = %d lines, want 3", len(lines))
+	}
+	if strings.Contains(lines[2], "matched_targets") {
+		t.Fatalf("allow line emitted matched_targets: %s", lines[2])
+	}
+	if !reflect.DeepEqual(allowTargets, allowOrig) {
+		t.Fatalf("caller slice mutated: got %v, want %v", allowTargets, allowOrig)
 	}
 }
 

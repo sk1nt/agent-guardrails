@@ -2,6 +2,7 @@ package policy
 
 import (
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -150,6 +151,9 @@ func splitShellSegments(cmd string) [][]string {
 					i++
 				} else if runes[i+1] == '&' {
 					op = ">&"
+					i++
+				} else if runes[i+1] == '|' {
+					op = ">|"
 					i++
 				}
 			}
@@ -300,27 +304,66 @@ func isEnvAssign(t string) bool {
 }
 
 // redirectTargets returns the tokens following a redirection operator in a raw
-// segment (e.g. the path after ">" or "2>>"). Pure-digit targets (the "1" in
-// "2>&1") and &-prefixed targets are fd references, not paths, and are skipped.
+// segment (e.g. the path after ">" or "2>>"). Heredoc delimiters (<<) are
+// never paths. On >& only fd dup/close/move targets (digits, "-",
+// digits+"-") are fd references, not paths. Input redirects (<) keep the
+// numeric/& filtering; output redirects (>, >>, >|, &>, &>>) accept any
+// literal file name, even one that looks like a number or starts with "&".
 func redirectTargets(seg []string) []string {
 	var out []string
 	for i := range seg {
 		if !isRedirectOp(seg[i]) || i+1 >= len(seg) {
 			continue
 		}
-		tgt := seg[i+1]
-		if isPureDigits(tgt) || strings.HasPrefix(tgt, "&") {
-			continue
+		if p, ok := redirectTargetPath(seg[i], seg[i+1]); ok {
+			out = append(out, p)
 		}
-		out = append(out, tgt)
 	}
 	return out
+}
+
+// redirectTargetPath returns the path a redirection operator writes to.
+// Heredoc delimiters (<<) are never filesystem paths. On >& the targets
+// that are fd references, not paths: fd duplication (2>&1, >&2), fd close
+// (>&-, 2>&-), and Bash fd moves (2>&1-, >&2-). Input redirects (<) keep
+// the numeric/& filtering. Output redirects (>, >>, >|, &>, &>>) accept any
+// literal file name, even one that looks like a number (echo hi > 123
+// writes a file named "123") or starts with "&" (echo hi > "&foo" writes a
+// file named "&foo").
+func redirectTargetPath(op, tgt string) (string, bool) {
+	if tgt == "" {
+		return "", false
+	}
+	suffix := strings.TrimLeft(op, "0123456789")
+	switch suffix {
+	case "<<":
+		// Heredoc delimiter, never a filesystem path.
+		return "", false
+	case "<":
+		// Input redirect: keep numeric/& filtering.
+		if isPureDigits(tgt) || strings.HasPrefix(tgt, "&") {
+			return "", false
+		}
+		return tgt, true
+	case ">&":
+		// fd duplication (2>&1, >&2), fd close (>&-, 2>&-), or Bash fd
+		// move (2>&1-, >&2-).
+		if tgt == "-" || isPureDigits(tgt) || (strings.HasSuffix(tgt, "-") && isPureDigits(tgt[:len(tgt)-1])) {
+			return "", false
+		}
+		return tgt, true
+	case ">", ">>", ">|", "&>", "&>>":
+		// File-opening output redirects accept any literal filename.
+		return tgt, true
+	default:
+		return "", false
+	}
 }
 
 func isRedirectOp(t string) bool {
 	s := strings.TrimLeft(t, "0123456789")
 	switch s {
-	case ">", ">>", "<", "<<", "&>", "&>>", ">&":
+	case ">", ">>", ">|", "<", "<<", "&>", "&>>", ">&":
 		return true
 	}
 	return false
@@ -344,6 +387,318 @@ func pathLike(t string) bool {
 	return strings.Contains(t, "/") || strings.HasPrefix(t, "~")
 }
 
+// editPatchTools are the tools whose args carry OMP edit directives or patch
+// text; only these run ExtractPatchPaths.
+var editPatchTools = map[string]bool{
+	"edit": true, "ast_edit": true, "apply_patch": true, "patch": true,
+}
+
+// patchHeaderPrefixes are the *** patch-header prefixes that carry a path.
+var patchHeaderPrefixes = []string{
+	"*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:",
+}
+
+// ompPathDirectives are @@: directives whose remainder names files.
+var ompPathDirectives = map[string]bool{
+	"open": true, "find": true, "edit": true, "create": true, "write": true,
+	"delete": true, "rm": true, "move": true, "rename": true, "mv": true,
+	"copy": true, "cp": true,
+}
+
+// ompTwoTokenDirectives take a source and a destination path.
+var ompTwoTokenDirectives = map[string]bool{
+	"move": true, "rename": true, "mv": true, "copy": true, "cp": true,
+}
+
+// ompNonPathDirectives carry no file path.
+var ompNonPathDirectives = map[string]bool{
+	"after": true, "before": true, "rep": true, "replace": true, "end": true,
+	"close": true, "context": true, "insert": true, "append": true,
+	"prepend": true, "line": true, "lines": true,
+}
+
+// ExtractPatchPaths pulls file paths out of OMP @@ edit directives, bare
+// @@path forms, and standard patch / unified-diff headers. Paths are
+// deduplicated, preserving first-seen order.
+func ExtractPatchPaths(input string) []string {
+	var out []string
+	seen := map[string]bool{}
+	emit := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	// Hunk state: a unified-diff hunk body (counted) or a Codex *** body
+	// (uncounted) must not have its +/- lines mistaken for patch headers.
+	// inOMPBody marks an OMP edit body after a @@ directive or bare @@path
+	// form: its lines are literal replacement/context text, never headers.
+	inHunk, haveCounts, inCodexBody, inOMPBody := false, false, false, false
+	oldLeft, newLeft := 0, 0
+	for _, line := range strings.Split(input, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.HasPrefix(line, "@@:") {
+			inHunk, haveCounts, inCodexBody = false, false, false
+			inOMPBody = true
+			body := strings.TrimSpace(strings.TrimPrefix(line, "@@:"))
+			if body == "" {
+				continue
+			}
+			head := strings.Fields(body)[0]
+			rest := strings.TrimSpace(body[len(head):])
+			if ompPathDirectives[head] {
+				if rest == "" {
+					continue
+				}
+				limit := 1
+				if ompTwoTokenDirectives[head] {
+					limit = 2
+				}
+				toks := splitQuoted(rest)
+				for i, tok := range toks {
+					if i >= limit {
+						break
+					}
+					emit(unquote(tok))
+				}
+				continue
+			}
+			if ompNonPathDirectives[head] {
+				continue
+			}
+			emit(head)
+			continue
+		}
+		if _, _, isUnified := parseUnifiedHunk(line); !isUnified && line != "@@" &&
+			!strings.HasPrefix(line, "@@ ") && strings.HasPrefix(line, "@@") {
+			// Bare OMP @@path form.
+			inHunk, haveCounts, inCodexBody = false, false, false
+			inOMPBody = true
+			cand := strings.TrimSpace(strings.TrimPrefix(line, "@@"))
+			if cand == "" || strings.HasPrefix(cand, "-") || strings.HasPrefix(cand, "+") {
+				continue
+			}
+			if toks := strings.Fields(cand); len(toks) > 0 {
+				emit(toks[0])
+			}
+			continue
+		}
+		// Inside an OMP body, literal diff/Codex markers are replacement
+		// text: they never clear the body and never emit paths.
+		if inOMPBody {
+			continue
+		}
+		if oldCnt, newCnt, ok := parseUnifiedHunk(line); ok {
+			inHunk, haveCounts, inCodexBody = true, true, false
+			oldLeft, newLeft = oldCnt, newCnt
+			continue
+		}
+		if line == "@@" || strings.HasPrefix(line, "@@ ") {
+			inHunk, haveCounts = true, false
+			continue
+		}
+		if strings.HasPrefix(line, "diff --git ") {
+			inHunk, haveCounts, inCodexBody = false, false, false
+			emitDiffGitHeader(line, emit)
+			continue
+		}
+		if line == "*** Begin Patch" || line == "*** End Patch" || line == "*** End of File" ||
+			strings.HasPrefix(line, "Index: ") {
+			inHunk, haveCounts, inCodexBody = false, false, false
+			continue
+		}
+		if !inHunk && !inCodexBody {
+			matched := false
+			for _, pre := range []string{"rename from ", "rename to ", "copy from ", "copy to "} {
+				if strings.HasPrefix(line, pre) {
+					matched = true
+					if rest := strings.TrimSpace(strings.TrimPrefix(line, pre)); rest != "" {
+						emit(unquote(rest))
+					}
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+		}
+		if pre, ok := codexHeaderPrefix(line); ok {
+			inHunk, haveCounts = false, false
+			inCodexBody = pre == "*** Update File:" || pre == "*** Add File:" || pre == "*** Move to:"
+			emit(unquote(strings.TrimSpace(strings.TrimPrefix(line, pre))))
+			continue
+		}
+		if inHunk {
+			if haveCounts {
+				consumed := true
+				switch {
+				case strings.HasPrefix(line, " "):
+					oldLeft--
+					newLeft--
+				case strings.HasPrefix(line, "-"):
+					oldLeft--
+				case strings.HasPrefix(line, "+"):
+					newLeft--
+				case strings.HasPrefix(line, "\\"):
+					// "\ No newline at end of file": counts unchanged.
+				default:
+					// Non-hunk line: close the hunk and fall through to
+					// the header extractor.
+					inHunk, haveCounts = false, false
+					consumed = false
+				}
+				if consumed {
+					if inHunk && oldLeft <= 0 && newLeft <= 0 {
+						inHunk, haveCounts = false, false
+					}
+					continue
+				}
+			} else if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "+") ||
+				strings.HasPrefix(line, "-") || strings.HasPrefix(line, "\\") {
+				continue
+			} else {
+				inHunk, inCodexBody = false, false
+			}
+		} else if inCodexBody {
+			if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "+") ||
+				strings.HasPrefix(line, "-") || strings.HasPrefix(line, "\\") {
+				continue
+			}
+			inCodexBody = false
+		}
+		emitPlusMinusHeader(line, emit)
+	}
+	return out
+}
+
+// parseUnifiedHunk parses a standard unified hunk header
+// "@@ -oldStart[,oldCount] +newStart[,newCount] @@..." and returns the two
+// line counts, defaulting an omitted ",count" to 1.
+func parseUnifiedHunk(line string) (oldCnt, newCnt int, ok bool) {
+	rest, found := strings.CutPrefix(line, "@@")
+	if !found {
+		return 0, 0, false
+	}
+	rest = strings.TrimPrefix(rest, " ")
+	oldPart, rest2, ok := strings.Cut(rest, " ")
+	if !ok {
+		return 0, 0, false
+	}
+	newPart, _, _ := strings.Cut(rest2, " ")
+	_, oCnt, ok1 := parseHunkRange(oldPart)
+	_, nCnt, ok2 := parseHunkRange(newPart)
+	if !ok1 || !ok2 {
+		return 0, 0, false
+	}
+	return oCnt, nCnt, true
+}
+
+// parseHunkRange parses one "-N[,M]" or "+N[,M]" hunk range component.
+func parseHunkRange(part string) (start, count int, ok bool) {
+	if !strings.HasPrefix(part, "-") && !strings.HasPrefix(part, "+") {
+		return 0, 0, false
+	}
+	num, cntStr, hasComma := strings.Cut(part[1:], ",")
+	n, err := strconv.Atoi(num)
+	if err != nil {
+		return 0, 0, false
+	}
+	c := 1
+	if hasComma {
+		if c, err = strconv.Atoi(cntStr); err != nil {
+			return 0, 0, false
+		}
+	}
+	return n, c, true
+}
+
+// codexHeaderPrefix returns the *** patch-header prefix of line, if any.
+func codexHeaderPrefix(line string) (string, bool) {
+	for _, pre := range patchHeaderPrefixes {
+		if strings.HasPrefix(line, pre) {
+			return pre, true
+		}
+	}
+	return "", false
+}
+
+// emitPlusMinusHeader extracts the path from a +++/--- patch header line.
+func emitPlusMinusHeader(line string, emit func(string)) {
+	var rest, stripPrefix string
+	switch {
+	case strings.HasPrefix(line, "+++ "):
+		rest, stripPrefix = line[4:], "b/"
+	case strings.HasPrefix(line, "--- "):
+		rest, stripPrefix = line[4:], "a/"
+	default:
+		return
+	}
+	rest = strings.SplitN(rest, "\t", 2)[0]
+	rest = strings.TrimSpace(rest)
+	if rest == "" || rest == "/dev/null" {
+		return
+	}
+	emit(strings.TrimPrefix(rest, stripPrefix))
+}
+
+// emitDiffGitHeader extracts the old and new paths from a "diff --git a/x b/y"
+// header line and emits them, in order.
+func emitDiffGitHeader(line string, emit func(string)) {
+	toks := splitQuoted(strings.TrimPrefix(line, "diff --git "))
+	if len(toks) < 2 {
+		return
+	}
+	emit(strings.TrimPrefix(unquote(toks[0]), "a/"))
+	emit(strings.TrimPrefix(unquote(toks[1]), "b/"))
+}
+
+// splitQuoted splits s on whitespace, keeping quoted runs intact.
+func splitQuoted(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+	flush := func() {
+		if cur.Len() > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+	}
+	for _, r := range s {
+		switch {
+		case inSingle:
+			cur.WriteRune(r)
+			if r == '\'' {
+				inSingle = false
+			}
+		case inDouble:
+			cur.WriteRune(r)
+			if r == '"' {
+				inDouble = false
+			}
+		case r == '\'':
+			inSingle = true
+			cur.WriteRune(r)
+		case r == '"':
+			inDouble = true
+			cur.WriteRune(r)
+		case r == ' ' || r == '\t':
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return out
+}
+
+// unquote strips one matching layer of surrounding single or double quotes.
+func unquote(t string) string {
+	if len(t) >= 2 && ((t[0] == '\'' && t[len(t)-1] == '\'') || (t[0] == '"' && t[len(t)-1] == '"')) {
+		return t[1 : len(t)-1]
+	}
+	return t
+}
+
 // collectPaths gathers every path-like token and redirect target from the
 // request's args and command lines, recursing into shell -c wrappers.
 func collectPaths(req CheckRequest) []string {
@@ -362,6 +717,17 @@ func collectPaths(req CheckRequest) []string {
 		}
 		for _, s := range argStrings(v) {
 			collectSegPaths(s, &raw)
+		}
+	}
+	if editPatchTools[req.ToolName] {
+		for _, k := range []string{"input", "patch", "diff"} {
+			v, ok := req.Args[k]
+			if !ok {
+				continue
+			}
+			for _, s := range argStrings(v) {
+				raw = append(raw, ExtractPatchPaths(s)...)
+			}
 		}
 	}
 	return raw
@@ -486,7 +852,25 @@ func Evaluate(p Policy, req CheckRequest, home string) CheckDecision {
 		}
 	}
 
+	// Restrictive-before-allow: evaluate learned rules in severity passes so
+	// a restrictive rule is never shadowed by an earlier allow baseline.
+	// Within a pass, slice order is preserved; the first match wins even in
+	// audit mode.
+	for _, action := range []string{"deny", "force_ask", "ask", "allow"} {
+		for _, rule := range p.LearnedRules {
+			if rule.Action != action {
+				continue
+			}
+			if d, ok := evalLearned(rule, p, req, home, cmdCwd, resolved, segs); ok {
+				return d
+			}
+		}
+	}
 	for _, rule := range p.LearnedRules {
+		switch rule.Action {
+		case "deny", "force_ask", "ask", "allow":
+			continue
+		}
 		if d, ok := evalLearned(rule, p, req, home, cmdCwd, resolved, segs); ok {
 			return d
 		}
@@ -796,6 +1180,9 @@ func evalLearned(rule Rule, p Policy, req CheckRequest, home, cwd string, resolv
 	if len(rule.Tools) > 0 && !containsString(rule.Tools, req.ToolName) {
 		return CheckDecision{}, false
 	}
+	if rule.Category == "workspace-boundary" {
+		return evalWorkspaceBoundary(rule, p, req, home, cwd)
+	}
 	var matched []string
 	for _, pre := range rule.PathPrefixes {
 		root := RealpathDeep(pre, cwd, home)
@@ -814,10 +1201,9 @@ func evalLearned(rule Rule, p Policy, req CheckRequest, home, cwd string, resolv
 		}
 	}
 	for _, s := range segs {
-		joined := strings.Join(s.clean, " ")
 		for _, pat := range rule.CommandPatterns {
-			if (s.head != "" && strings.HasPrefix(s.head, pat)) || strings.Contains(joined, pat) {
-				matched = append(matched, pat)
+			if matchCommandPattern(s, pat) {
+				matched = append(matched, truncateTarget(Redact(strings.Join(s.clean, " ")), 120))
 			}
 		}
 	}
@@ -849,6 +1235,260 @@ func evalLearned(rule Rule, p Policy, req CheckRequest, home, cwd string, resolv
 		Reason:            rule.Reason,
 		MatchedTargets:    matched,
 	}, true
+}
+
+// valueFlags lists, per command head, the flags that consume the next
+// separate token as their argument, so positional matching skips over them.
+var valueFlags = map[string]map[string]bool{
+	"systemctl": {"-H": true, "--host": true, "-M": true, "--machine": true, "-p": true, "--property": true, "-t": true, "--type": true, "-s": true, "--signal": true, "-n": true, "--lines": true, "-o": true, "--output": true, "--root": true},
+	"docker":    {"-H": true, "--host": true, "--context": true, "--config": true, "-l": true, "--log-level": true, "-f": true, "--file": true, "-p": true, "--project-name": true, "--project-directory": true, "--env-file": true},
+	"apt":       {"-o": true, "-t": true, "--target-release": true, "-c": true},
+	"apt-get":   {"-o": true, "-t": true, "--target-release": true, "-c": true},
+	"pip":       {"--python": true, "-p": true, "--directory": true, "--project": true, "-C": true},
+	"pip3":      {"--python": true, "-p": true, "--directory": true, "--project": true, "-C": true},
+	"uv":        {"--python": true, "-p": true, "--directory": true, "--project": true, "-C": true, "--config-file": true},
+}
+
+// positionalArgs returns the non-flag arguments of a command tail, skipping
+// flags that consume a separate value for this head. Everything after "--"
+// is positional.
+func positionalArgs(head string, rest []string) []string {
+	var pos []string
+	flags := valueFlags[head]
+	for i := 0; i < len(rest); i++ {
+		tok := rest[i]
+		if tok == "--" {
+			pos = append(pos, rest[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(tok, "-") {
+			if !strings.Contains(tok, "=") && flags[tok] {
+				i++
+			}
+			continue
+		}
+		pos = append(pos, tok)
+	}
+	return pos
+}
+
+// matchCommandPattern reports whether segment s matches pattern pat: an
+// exact command head, then the pattern's remaining tokens as positional
+// arguments, skipping value-taking flags.
+func matchCommandPattern(s seg, pat string) bool {
+	toks := strings.Fields(pat)
+	if len(toks) == 0 || s.head == "" {
+		return false
+	}
+	if s.head != toks[0] {
+		return false
+	}
+	if len(toks) == 1 {
+		return true
+	}
+	pos := positionalArgs(s.head, s.clean[1:])
+	if len(pos) < len(toks)-1 {
+		return false
+	}
+	for i := range len(toks) - 1 {
+		if pos[i] != toks[i+1] {
+			return false
+		}
+	}
+	return true
+}
+
+// truncateTarget normalises a command line to one line and truncates it to
+// max runes, marking the cut with "...".
+func truncateTarget(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if len(r) > max {
+		return string(r[:max]) + "..."
+	}
+	return s
+}
+
+// writeFileTools are the tools whose args name files they write.
+var writeFileTools = map[string]bool{
+	"write": true, "edit": true, "ast_edit": true, "apply_patch": true,
+	"patch": true, "write_file": true, "edit_file": true, "create_file": true,
+	"replace_file_content": true, "multi_replace_file_content": true,
+}
+
+// writePathArgKeys are the tool-arg keys whose values are written files.
+// Cwd/cwd are deliberately absent: they name where a command runs, not a
+// file it writes.
+var writePathArgKeys = []string{
+	"Path", "TargetFile", "DirectoryPath", "ScriptPath", "AbsolutePath",
+	"path", "file_path", "dir", "paths",
+}
+
+// evalWorkspaceBoundary fires when a write request targets paths outside
+// every known workspace root. It needs at least one workspace-scope allow
+// baseline to have anything to compare against.
+func evalWorkspaceBoundary(rule Rule, p Policy, req CheckRequest, home, cwd string) (CheckDecision, bool) {
+	if len(rule.Tools) > 0 && !containsString(rule.Tools, req.ToolName) {
+		return CheckDecision{}, false
+	}
+	var roots []string
+	for _, r := range p.LearnedRules {
+		if r.Category != "workspace-scope" || r.Action != "allow" {
+			continue
+		}
+		for _, pre := range r.PathPrefixes {
+			if root := RealpathDeep(pre, "", home); root != "" {
+				roots = append(roots, root)
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return CheckDecision{}, false
+	}
+	if scratch := RealpathDeep("~/scratch", "", home); scratch != "" {
+		roots = append(roots, scratch)
+	}
+	for _, pre := range rule.PathPrefixes {
+		if root := RealpathDeep(pre, "", home); root != "" {
+			roots = append(roots, root)
+		}
+	}
+
+	writePaths := collectWritePaths(req, cwd, home)
+	if len(writePaths) == 0 {
+		return CheckDecision{}, false
+	}
+	var outside []string
+	for _, wp := range writePaths {
+		inside := false
+		for _, root := range roots {
+			if IsUnder(wp, root) {
+				inside = true
+				break
+			}
+		}
+		if !inside {
+			outside = append(outside, wp)
+		}
+	}
+	if len(outside) == 0 {
+		return CheckDecision{}, false
+	}
+
+	reason := "write outside known workspaces: " + strings.Join(outside, ", ")
+	if p.Mode == "audit" || rule.Mode == "audit" {
+		return CheckDecision{
+			Decision:          rule.Action,
+			EffectiveDecision: "allow",
+			RuleID:            rule.ID,
+			Category:          rule.Category,
+			Reason:            reason,
+			MatchedTargets:    outside,
+			AuditOnly:         true,
+		}, true
+	}
+	eff := rule.Action
+	if (rule.Action == "ask" || rule.Action == "force_ask") && !req.Interactive {
+		eff = "deny"
+	}
+	return CheckDecision{
+		Decision:          rule.Action,
+		EffectiveDecision: eff,
+		RuleID:            rule.ID,
+		Category:          rule.Category,
+		Reason:            reason,
+		MatchedTargets:    outside,
+	}, true
+}
+
+// collectWritePaths returns the resolved paths a request writes: file-tool
+// path args plus patch-extracted paths, or bash output-redirect targets.
+func collectWritePaths(req CheckRequest, cwd, home string) []string {
+	var raw []string
+	if writeFileTools[req.ToolName] {
+		for _, k := range writePathArgKeys {
+			v, ok := req.Args[k]
+			if !ok {
+				continue
+			}
+			raw = append(raw, argStrings(v)...)
+		}
+		if editPatchTools[req.ToolName] {
+			for _, k := range []string{"input", "patch", "diff"} {
+				v, ok := req.Args[k]
+				if !ok {
+					continue
+				}
+				for _, s := range argStrings(v) {
+					raw = append(raw, ExtractPatchPaths(s)...)
+				}
+			}
+		}
+		return resolveWritePaths(raw, cwd, home, false)
+	}
+	if req.ToolName == "bash" || req.ToolName == "run_command" {
+		for _, k := range cmdArgKeys {
+			v, ok := req.Args[k]
+			if !ok {
+				continue
+			}
+			for _, s := range argStrings(v) {
+				collectBashWritePaths(s, &raw)
+			}
+		}
+		return resolveWritePaths(raw, cwd, home, true)
+	}
+	return nil
+}
+
+// resolveWritePaths resolves, deduplicates, and (for bash) drops /dev targets.
+func resolveWritePaths(raw []string, cwd, home string, skipDev bool) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, rp := range raw {
+		res := RealpathDeep(rp, cwd, home)
+		if res == "" || seen[res] {
+			continue
+		}
+		if skipDev && IsUnder(res, "/dev") {
+			continue
+		}
+		seen[res] = true
+		out = append(out, res)
+	}
+	return out
+}
+
+// collectBashWritePaths walks one command line's segments, collecting output
+// redirect targets and recursing into shell -c wrappers.
+func collectBashWritePaths(cmd string, raw *[]string) {
+	for _, seg := range splitShellSegments(cmd) {
+		*raw = append(*raw, outputRedirectTargets(seg)...)
+		if script, ok := shellWrapperScript(stripWrappers(seg)); ok {
+			collectBashWritePaths(script, raw)
+		}
+	}
+}
+
+// outputRedirectTargets returns the tokens following an output redirection
+// operator (>, >>, >|, &>, &>>, >& — with an optional fd prefix). Input
+// redirects and fd dups are not writes.
+func outputRedirectTargets(seg []string) []string {
+	var out []string
+	for i := range seg {
+		if !isRedirectOp(seg[i]) || i+1 >= len(seg) {
+			continue
+		}
+		switch strings.TrimLeft(seg[i], "0123456789") {
+		case ">", ">>", ">|", "&>", "&>>", ">&":
+		default:
+			continue
+		}
+		if p, ok := redirectTargetPath(seg[i], seg[i+1]); ok {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func forceAsk(gate Rule, reason string, interactive bool) CheckDecision {

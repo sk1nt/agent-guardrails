@@ -11,26 +11,28 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
+
+	"agent-guardrails/internal/policy"
 )
 
 // Event is one guardrail decision record.
 type Event struct {
-	TS                string  `json:"ts"`
-	Harness           string  `json:"harness"`
-	SessionID         string  `json:"session_id"`
-	Cwd               string  `json:"cwd"`
-	Tool              string  `json:"tool"`
-	Decision          string  `json:"decision"`
-	EffectiveDecision string  `json:"effective_decision"`
-	AuditOnly         bool    `json:"audit_only"`
-	RuleID            string  `json:"rule_id"`
-	Category          string  `json:"category"`
-	Reason            string  `json:"reason"`
-	LatencyMS         float64 `json:"latency_ms"`
+	TS                string   `json:"ts"`
+	Harness           string   `json:"harness"`
+	SessionID         string   `json:"session_id"`
+	Cwd               string   `json:"cwd"`
+	Tool              string   `json:"tool"`
+	Decision          string   `json:"decision"`
+	EffectiveDecision string   `json:"effective_decision"`
+	AuditOnly         bool     `json:"audit_only"`
+	RuleID            string   `json:"rule_id"`
+	Category          string   `json:"category"`
+	Reason            string   `json:"reason"`
+	LatencyMS         float64  `json:"latency_ms"`
+	MatchedTargets    []string `json:"matched_targets,omitempty"`
 }
 
 // DefaultEventsPath returns the canonical events.jsonl location under home.
@@ -38,25 +40,8 @@ func DefaultEventsPath(home string) string {
 	return filepath.Join(home, ".local", "share", "agent-guardrails", "events.jsonl")
 }
 
-var (
-	reBearer   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
-	reSkKey    = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
-	reGH       = regexp.MustCompile(`\bgh[po]_[A-Za-z0-9]{20,}\b`)
-	reGoogle   = regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`)
-	reSlack    = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{8,}\b`)
-	reKeyValue = regexp.MustCompile(`(?i)\b(token|key|secret|password)=([A-Za-z0-9+/=]{32,}|[0-9a-fA-F]{32,})`)
-)
-
 // Redact scrubs secret-looking material from a string.
-func Redact(s string) string {
-	s = reBearer.ReplaceAllString(s, "Bearer [REDACTED]")
-	s = reSkKey.ReplaceAllString(s, "sk-[REDACTED]")
-	s = reGH.ReplaceAllString(s, "[REDACTED]")
-	s = reGoogle.ReplaceAllString(s, "[REDACTED]")
-	s = reSlack.ReplaceAllString(s, "[REDACTED]")
-	s = reKeyValue.ReplaceAllString(s, "${1}=[REDACTED]")
-	return s
-}
+func Redact(s string) string { return policy.Redact(s) }
 
 // Logger appends events to a JSONL file.
 type Logger struct {
@@ -83,6 +68,17 @@ func (l *Logger) Append(ev Event) error {
 	ev.RuleID = Redact(ev.RuleID)
 	ev.Category = Redact(ev.Category)
 	ev.Reason = Redact(ev.Reason)
+	if ev.Decision == "allow" {
+		// Allow events carry no matched targets: the key must not appear.
+		ev.MatchedTargets = nil
+	}
+	if len(ev.MatchedTargets) > 0 {
+		redacted := make([]string, len(ev.MatchedTargets))
+		for i, t := range ev.MatchedTargets {
+			redacted[i] = Redact(t)
+		}
+		ev.MatchedTargets = redacted
+	}
 
 	line, err := json.Marshal(ev)
 	if err != nil {
